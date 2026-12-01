@@ -239,6 +239,20 @@ def _rebuff_eta() -> float | None:
     return max(0.0, alvo - time.monotonic())
 
 
+def _idle_eta() -> float | None:
+    """Segundos ate o proximo double click de manutencao, pra HUD.
+
+    None = agenda ainda nao armada (macro parado ou aguardando primeiro ciclo)
+    >= 0 = quanto falta
+    """
+    if not state.active:
+        return None
+    alvo = state.next_idle_at
+    if alvo <= 0.0:
+        return None
+    return max(0.0, alvo - time.monotonic())
+
+
 def _log(msg: str) -> None:
     try:
         data = (msg + "\n").encode("utf-8")
@@ -814,6 +828,8 @@ class State:
     # Deadline (monotonic) do proximo rebuff. 0.0 = agenda ainda nao armada.
     # Publicado pelo _sync_scheduler pra HUD desenhar o regressivo.
     next_sync_at: float = 0.0
+    # Deadline (monotonic) do proximo double click do _idle_tick.
+    next_idle_at: float = 0.0
     # Segundos de bot ATIVO acumulados. Tempo parado (Ctrl+K desligado) nao
     # conta. Acumulado pelo _probe_loop, que so roda com o macro ligado.
     run_secs: float = 0.0
@@ -1051,12 +1067,124 @@ def _move_cursor_to(ic, tx: int, ty: int) -> bool:
     return err <= _MOVE_ACCEPT
 
 
-def _human_click(ic, double: bool = False, right: bool = False) -> None:
-    # Click in place — no pre-click drift. Pre-delay gaussiano.
+_drift_lock = threading.Lock()
+_drift_x = 0
+_drift_y = 0
+
+# Estado do movimento pre-clique do _confirma_principal (ancora + historico)
+_combat_anchor: tuple[int, int] | None = None
+_combat_last_pos: tuple[int, int] | None = None
+_combat_clicks_left: int = 0
+_combat_history: list[tuple[int, int]] = []
+
+
+def _micro_drift(ic, max_radius: int = 5, prob: float = 0.78) -> None:
+    """Pequeno passeio aleatorio limitado em torno da ancora de combate."""
+    global _drift_x, _drift_y
+    if ic is None or random.random() > prob:
+        return
+    with _drift_lock:
+        dx = random.choice((-2, -1, 0, 1, 2))
+        dy = random.choice((-2, -1, 0, 1, 2))
+        if abs(_drift_x + dx) > max_radius:
+            dx = -1 if _drift_x > 0 else 1
+        if abs(_drift_y + dy) > max_radius:
+            dy = -1 if _drift_y > 0 else 1
+        if dx or dy:
+            ic.move_relative(dx, dy)
+            _drift_x += dx
+            _drift_y += dy
+
+
+def _move_before_combat_click(ic) -> None:
+    """Verifica a posicao atual do mouse, move alguns pixels (esq/dir + Y)
+    com curva Bezier antes de clicar e volta para a posicao inicial apos
+    alguns cliques, evitando repetir locais recentes.
+    """
+    global _combat_anchor, _combat_last_pos, _combat_clicks_left, _combat_history
     if ic is None:
         return
-    _sleep_human(0.018, 0.060)
-    ic.send_mouse_click(double=double, right=right)
+    cur = _cursor_pos()
+    if cur is None:
+        return
+
+    with _drift_lock:
+        # Primeira vez ou usuario moveu o mouse manualmente (>55px): nova ancora
+        if (_combat_anchor is None or _combat_last_pos is None
+                or max(abs(cur[0] - _combat_last_pos[0]),
+                       abs(cur[1] - _combat_last_pos[1])) > 55):
+            _combat_anchor = cur
+            _combat_last_pos = cur
+            _combat_clicks_left = random.randint(3, 7)
+            _combat_history.clear()
+
+        # Fim do ciclo: retorna suavemente a posicao inicial e sorteia novo ciclo
+        if _combat_clicks_left <= 0:
+            ax, ay = _combat_anchor
+            _move_cursor_to(ic, ax, ay)
+            _sleep_human(0.04, 0.11)
+            cur = _cursor_pos() or (ax, ay)
+            _combat_clicks_left = random.randint(3, 7)
+
+        ax, ay = _combat_anchor
+        cur_ox = cur[0] - ax
+        cur_oy = cur[1] - ay
+
+        # Sorteia offset novo (sempre com movimento lateral visivel, longe do historico)
+        best = None
+        best_score = -1.0
+        for _ in range(24):
+            side = random.choice((-1, 1))
+            ox = side * random.randint(6, 28)
+            oy = random.randint(-12, 12)
+            d_cur = ((ox - cur_ox) ** 2 + (oy - cur_oy) ** 2) ** 0.5
+            if d_cur < 5.0:
+                continue
+            if _combat_history:
+                d_hist = min(
+                    ((ox - hx) ** 2 + (oy - hy) ** 2) ** 0.5
+                    for hx, hy in _combat_history
+                )
+            else:
+                d_hist = 99.0
+            if d_hist >= 6.0:
+                best = (ox, oy)
+                break
+            if d_hist > best_score:
+                best_score = d_hist
+                best = (ox, oy)
+
+        if best is None:
+            best = (random.choice((-1, 1)) * random.randint(8, 24),
+                    random.randint(-10, 10))
+
+        _combat_history.append(best)
+        if len(_combat_history) > 24:
+            del _combat_history[0]
+
+        tx = ax + best[0]
+        ty = ay + best[1]
+        dx = tx - cur[0]
+        dy = ty - cur[1]
+        if dx or dy:
+            _human_move(ic, dx, dy,
+                        steps=random.randint(6, 12),
+                        total_ms=random.uniform(55.0, 145.0))
+            _sleep_human(0.025, 0.085)
+
+        _combat_last_pos = _cursor_pos() or (tx, ty)
+        _combat_clicks_left -= 1
+
+
+def _human_click(ic, double: bool = False, right: bool = False,
+                 jitter: bool = True, drift: bool = True) -> None:
+    # Micro-drift espacial opcional + pre-delay gaussiano antes do clique.
+    if ic is None:
+        return
+    if jitter and drift:
+        _micro_drift(ic)
+    _sleep_human(0.018, 0.068)
+    ic.send_mouse_click(double=double, right=right, jitter=jitter)
 
 
 def _spam_key(ic, key: str, duration: float, abortar=None) -> int:
@@ -1090,17 +1218,35 @@ def _f1_teclado() -> bool:
 def _confirma_principal(ic) -> None:
     """Mantem a skill principal batendo, no modo configurado.
 
-    mouse   -> double right-click (o autoclick nativo do jogo)
+    mouse   -> variacao organica em torno do double right-click (principalmente
+               double nativo, mas com variacoes ocasionais de intervalo duplo
+               manual ou burst curto + micro-drift anti-heatmap)
     teclado -> a propria F1 batida duas vezes, com intervalo humano
     """
     if ic is None:
         return
     if _f1_teclado():
-        ic.send_key('f1', hold_sec=_human_hold(0.03, 0.07))
-        time.sleep(random.uniform(0.05, 0.12))
-        ic.send_key('f1', hold_sec=_human_hold(0.03, 0.07))
+        ic.send_key('f1', hold_sec=_human_hold(0.03, 0.075))
+        time.sleep(random.uniform(0.055, 0.14))
+        ic.send_key('f1', hold_sec=_human_hold(0.03, 0.075))
+        return
+
+    _move_before_combat_click(ic)
+
+    roll = random.random()
+    if roll < 0.80:
+        # Padrao principal: double right-click com jitter interno
+        _human_click(ic, double=True, right=True, jitter=True, drift=False)
+    elif roll < 0.93:
+        # Dois cliques separados com pausa levemente mais longa e micro-drift entre eles
+        _human_click(ic, double=False, right=True, jitter=True, drift=False)
+        time.sleep(random.uniform(0.11, 0.24))
+        _human_click(ic, double=False, right=True, jitter=True, drift=True)
     else:
-        _human_click(ic, double=True, right=True)
+        # Burst curto ocasional (double + 1 confirmacao extra)
+        _human_click(ic, double=True, right=True, jitter=True, drift=False)
+        time.sleep(random.uniform(0.08, 0.18))
+        _human_click(ic, double=False, right=True, jitter=True, drift=True)
 
 
 def _hp_emergencia() -> bool:
@@ -1137,28 +1283,34 @@ def _esperar_hp(limite: float = _SYNC_HP_WAIT) -> bool:
 
 
 def _spam_right_click(ic, duration: float, abortar=None) -> int:
-    """Martela right-click por `duration` segundos (Wartale rebuff).
-    Retorna quantos cliques sairam (log).
+    """Martela right-click por `duration` segundos com cadencia humanizada.
 
-    A taxa alvo e sorteada a CADA clique dentro de _SYNC_SPAM_HZ_LO..HI e o
-    tempo gasto no proprio clique (send_mouse_click tem delay beta entre down e
-    up) e descontado do intervalo — assim a taxa real fica na faixa pedida em
-    vez de derivar pra baixo.
+    Evita metralhadora fixa de 5-8 Hz no mesmo pixel:
+    - Sorteia uma faixa base de ritmo por rajada (3.8..7.6 Hz)
+    - Varia a frequencia a cada clique com micro-hesitacoes ocasionais
+    - Aplica micro-drift espacial em parte dos cliques (anti-heatmap)
     """
     if ic is None or duration <= 0:
         return 0
     deadline = time.monotonic() + duration
+    burst_lo = random.uniform(3.6, 5.0)
+    burst_hi = random.uniform(max(burst_lo + 1.0, 5.8), 7.6)
     n = 0
     while time.monotonic() < deadline and not state.stop:
         if abortar is not None and abortar():
             break
         t0 = time.monotonic()
+        if random.random() < 0.55:
+            _micro_drift(ic, max_radius=4, prob=1.0)
         ic.send_mouse_click(right=True)
         n += 1
-        hz  = random.uniform(_SYNC_SPAM_HZ_LO, _SYNC_SPAM_HZ_HI)
+        hz = random.uniform(burst_lo, burst_hi)
         gap = (1.0 / hz) - (time.monotonic() - t0)
+        if random.random() < 0.16:
+            # Pequena hesitacao humana entre cliques da rajada
+            gap *= random.uniform(1.35, 2.15)
         if gap > 0:
-            time.sleep(max(0.01, random.gauss(gap, gap * 0.20)))
+            time.sleep(max(0.012, random.gauss(gap, gap * 0.28)))
     return n
 
 
@@ -2166,38 +2318,66 @@ _ic: ArduinoHID | None = None
 _hud: HUD | None = None
 
 
+def _next_idle_delay(base: float, mood: str) -> float:
+    """Sorteia o intervalo ate o proximo double-click de manutencao.
+
+    Em modo rapido (base <= 2s): variacao assimetrica curta (0.8..2.2s).
+    Em modo normal: sorteia na janela de 5s a 15s (5,6,7,8,9,10,11,12,13,14,15)
+    com pesos que mudam conforme o `mood` da sessao + jitter continuo de
+    sub-segundo, evitando histograma gaussiano estacionario.
+    """
+    if base <= 2.0:
+        return max(0.75, min(2.35, random.lognormvariate(0.15, 0.28)))
+
+    buckets = (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+    if mood == "fast":
+        weights = (4, 5, 5, 4, 3, 2, 2, 1, 1, 1, 1)
+    elif mood == "mid":
+        weights = (1, 2, 3, 4, 5, 5, 4, 3, 2, 1, 1)
+    elif mood == "slow":
+        weights = (1, 1, 1, 2, 2, 3, 4, 5, 5, 4, 3)
+    else:  # "wide" — distribuicao quase uniforme
+        weights = (2, 2, 3, 3, 3, 3, 3, 3, 3, 2, 2)
+
+    anchor = random.choices(buckets, weights=weights, k=1)[0]
+    frac = random.uniform(-0.42, 0.48)
+    # Pequena chance (~6%) de hesitacao extra sem estourar o limite seguro
+    if random.random() < 0.06:
+        frac += random.uniform(0.3, 1.1)
+    return max(4.6, min(15.2, anchor + frac))
+
+
 def _idle_tick() -> None:
     # Double-click de manutencao (mantem o boneco batendo no auto do jogo).
-    # Intervalo base escolhido na HUD (3/7/10/12/15s) + jitter gaussiano 0.5-1.5s
-    # por disparo, pra nao virar um intervalo perfeito nos logs.
+    # Apos cada disparo, sorteia um novo intervalo na janela de 5..15s com
+    # drift de ritmo ao longo da sessao e publica `state.next_idle_at` pra HUD.
     last_fatigue_time = time.time()
-    fatigue_interval  = random.uniform(600, 1800)
+    fatigue_interval  = random.uniform(480, 1500)
+    moods = ("fast", "mid", "slow", "wide")
+    mood = random.choice(moods)
+    mood_left = random.randint(3, 7)
 
     while not state.stop:
-        if not _can_tick():
-            time.sleep(0.1)
-            continue
-
-        if not state.ready:
+        if not _can_tick() or not state.ready:
+            state.next_idle_at = 0.0
             time.sleep(0.1)
             continue
 
         # Cede pra pot enquanto HP critico
         if state.hp_critical:
+            state.next_idle_at = 0.0
             time.sleep(0.05)
             continue
 
-        base   = float(getattr(_settings, "autoclick_secs", 10))
-        # Jitter escala com o intervalo: em bases curtas (opcao 1s) usa micro-
-        # variacao (~0.1-0.5s) pra ficar perto do alvo sem NUNCA cair em intervalo
-        # fixo (fingerprint do WarningAutoMouse); em bases maiores mantem 0.5-1.5s.
-        if base <= 2.0:
-            jitter = max(0.1, min(0.5, random.gauss(0.25, 0.1)))
-        else:
-            jitter = max(0.5, min(1.5, random.gauss(1.0, 0.25)))
-        wait   = base + jitter
+        base = float(getattr(_settings, "autoclick_secs", 10))
+        wait = _next_idle_delay(base, mood)
+        mood_left -= 1
+        if mood_left <= 0:
+            mood = random.choice(moods)
+            mood_left = random.randint(3, 7)
 
         deadline = time.monotonic() + wait
+        state.next_idle_at = deadline
         interrupted = False
         while time.monotonic() < deadline and not state.stop:
             if not state.active or state.syncing or state.hp_critical:
@@ -2206,19 +2386,24 @@ def _idle_tick() -> None:
             time.sleep(0.1)
 
         if state.stop:
+            state.next_idle_at = 0.0
             break
 
         if interrupted:
+            state.next_idle_at = 0.0
             continue
 
         now = time.time()
         if now - last_fatigue_time > fatigue_interval:
-            fatigue_pause = random.uniform(5.0, 15.0)
+            fatigue_pause = random.uniform(4.0, 14.0)
             deadline_f = time.monotonic() + fatigue_pause
+            state.next_idle_at = deadline_f
             while time.monotonic() < deadline_f and not state.stop:
+                if not state.active:
+                    break
                 time.sleep(0.1)
             last_fatigue_time = time.time()
-            fatigue_interval  = random.uniform(600, 1800)
+            fatigue_interval  = random.uniform(480, 1500)
             continue
 
         if _ic and _can_tick():
@@ -3580,6 +3765,7 @@ def main() -> None:
         get_active=_is_active,
         get_rebuff_eta=_rebuff_eta,
         get_repot_eta=_repot_eta,
+        get_idle_eta=_idle_eta,
         resolutions=resolution_keys(),
         get_resolution=_current_resolution,
         capture_ratio=_capture_ratio,

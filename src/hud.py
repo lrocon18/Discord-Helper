@@ -67,6 +67,7 @@ class HUD:
         buff_mapped: Callable[[str], bool] = None,
         get_rebuff_eta: Callable[[], float] = None,
         get_repot_eta: Callable[[], float] = None,
+        get_idle_eta: Callable[[], float] = None,
         war_bars_opt: bool = False,
     ):
         self._runtime    = settings
@@ -79,6 +80,7 @@ class HUD:
         self._get_active = get_active
         self._get_eta    = get_rebuff_eta
         self._get_rep    = get_repot_eta
+        self._get_idle   = get_idle_eta
         self._resolutions = resolutions or []
         self._get_res     = get_resolution
         self._capture     = capture_ratio
@@ -140,6 +142,8 @@ class HUD:
         self._eta_txt     = None   # ultimo texto desenhado (evita reflow por tick)
         self._rep_lbl     = None   # regressivo do repot, sob o do rebuff
         self._rep_txt     = None
+        self._idle_lbl    = None   # regressivo do proximo double click
+        self._idle_txt    = None
 
     # ── thread entrypoint ─────────────────────────────────────────────────
     def run(self):
@@ -920,17 +924,21 @@ class HUD:
             # Regressivo do rebuff — fonte monoespacada de proposito: com Segoe
             # a largura mudaria a cada segundo e o badge (ancorado pela direita)
             # ficaria tremendo de lado. So e empacotado quando ha agenda.
+            idle = tk.Label(m, text="", bg=_SUCCESS, fg="white",
+                            font=("Consolas", 8))
             eta = tk.Label(m, text="", bg=_SUCCESS, fg="white",
                            font=("Consolas", 8))
             rep = tk.Label(m, text="", bg=_SUCCESS, fg="white",
                            font=("Consolas", 8))
             self._mini = m
             self._mini_lbl = lbl
+            self._idle_lbl = idle
             self._eta_lbl = eta
             self._rep_lbl = rep
         except Exception:
             self._mini = None
             self._mini_lbl = None
+            self._idle_lbl = None
             self._eta_lbl = None
             self._rep_lbl = None
 
@@ -960,11 +968,49 @@ class HUD:
         try:
             self._mini.configure(bg=bg)
             self._mini_lbl.configure(text=txt, bg=bg)
-            for sub in (self._eta_lbl, self._rep_lbl):
+            for sub in (self._idle_lbl, self._eta_lbl, self._rep_lbl):
                 if sub is not None:
                     sub.configure(bg=bg)
         except Exception:
             pass
+        self._place_mini()
+
+    def _update_idle(self, active: bool):
+        """Regressivo ate o proximo double click, sempre visivel em Executando."""
+        if self._mini is None or self._idle_lbl is None:
+            return
+        txt = ""
+        if active:
+            eta = None
+            if self._get_idle is not None:
+                try:
+                    eta = self._get_idle()
+                except Exception:
+                    eta = None
+            if eta is None:
+                txt = "Prox. double click: --"
+            else:
+                s = max(0, int(eta + 0.5))
+                txt = f"Prox. double click: {s}s"
+        if txt == self._idle_txt:
+            return
+        self._idle_txt = txt
+        try:
+            if txt:
+                self._idle_lbl.configure(text=txt)
+                if not self._idle_lbl.winfo_ismapped():
+                    if self._eta_lbl is not None and self._eta_lbl.winfo_ismapped():
+                        self._idle_lbl.pack(padx=12, pady=(0, 3),
+                                            before=self._eta_lbl)
+                    elif self._rep_lbl is not None and self._rep_lbl.winfo_ismapped():
+                        self._idle_lbl.pack(padx=12, pady=(0, 3),
+                                            before=self._rep_lbl)
+                    else:
+                        self._idle_lbl.pack(padx=12, pady=(0, 3))
+            else:
+                self._idle_lbl.pack_forget()
+        except Exception:
+            return
         self._place_mini()
 
     def _update_eta(self, active: bool):
@@ -1072,6 +1118,7 @@ class HUD:
         # Badge permanente: a partir daqui so alterna Executando/Parado.
         if self._mini is not None:
             self._update_badge(active)
+            self._update_idle(active)
             self._update_eta(active)
             self._update_repot(active)
         # Status + poll de resolucao so enquanto a config existe (antes de ligar).

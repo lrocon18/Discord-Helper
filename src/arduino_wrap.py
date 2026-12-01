@@ -288,26 +288,27 @@ class ArduinoHID:
         delay = base_min + (base_max - base_min) * val
         time.sleep(delay)
 
-    def send_mouse_click(self, double: bool = False, right: bool = False) -> None:
-        """Click NO LUGAR, com delay beta-distribuído entre down e up.
+    def send_mouse_click(self, double: bool = False, right: bool = False,
+                         jitter: bool = False) -> None:
+        """Click NO LUGAR, com delay beta-distribuido entre down e up.
 
-        O cursor nao e deslocado aqui. Havia um tremor de +-2px antes de cada
-        clique (e +-1px antes do segundo, no double) que servia de dirty trail
-        anti-heatmap; foi removido a pedido do usuario. Quem chama decide a
-        coordenada e o clique cai exatamente nela.
-
-        A variacao humana que sobra e TEMPORAL: o intervalo down/up continua
-        beta-distribuido, e o pre-delay gaussiano de _human_click tambem.
+        Quando jitter=True, pode aplicar um micro-deslize de +-1px entre o 1o e
+        o 2o clique do double-click (imitando tremor natural do dedo).
         """
         btn = 'R' if right else 'L'
 
         self._write_line(f"MD{btn}")
-        self._human_delay(0.015, 0.080)
+        self._human_delay(0.016, 0.085)
         self._write_line(f"MU{btn}")
 
         if double:
-            self._human_delay(0.040, 0.120)
+            self._human_delay(0.042, 0.135)
+            if jitter and random.random() < 0.45:
+                sx = random.choice((-1, 0, 1))
+                sy = random.choice((-1, 0, 1))
+                if sx or sy:
+                    self._write_line(f"M{sx},{sy}")
             self._write_line(f"MD{btn}")
-            self._human_delay(0.010, 0.065)
+            self._human_delay(0.012, 0.072)
             self._write_line(f"MU{btn}")
 
