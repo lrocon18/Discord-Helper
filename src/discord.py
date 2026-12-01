@@ -636,7 +636,7 @@ def _apply_resolution_profile(w: int, h: int) -> tuple | None:
     # Opcionais — profiles antigos (mapeados antes do repot) nao tem essas chaves.
     _RA_R = p.get('RA'); _RB_R = p.get('RB'); _RC_R = p.get('RC')
     _CUR_PROFILE = target
-    if (not _ZMAP_OK
+    if (_GAME == "wartale" and not _ZMAP_OK
             and getattr(_settings, "war_bars_manual", False)):
         _log(f"[CFG] barras manuais pedidas, mas {w}x{h} nao tem ZA/ZB/ZC "
              f"(profile aplicado: {target[0]}x{target[1]}) — seguindo no "
@@ -1978,7 +1978,7 @@ def _war_manual() -> bool:
     faria o macro ler o ratio default do PT EU, que aponta pra outro lugar da
     tela. Sem o mapeamento a funcao devolve False e o automatico assume.
     """
-    return (_ZMAP_OK
+    return (_GAME == "wartale" and _ZMAP_OK
             and bool(getattr(_settings, "war_bars_manual", False)))
 
 
@@ -2844,35 +2844,38 @@ def _probe_loop() -> None:
                     _log(f"[CFG] resolution {w}x{h} -> profile {applied[0]}x{applied[1]}")
                 hdc_s = user32.GetDC(None)
                 try:
-                    # Resolucao mudou: a geometria travada nao vale mais.
-                    if _war_dims_key != (w, h, ox, oy):
-                        _war_dims_key   = (w, h, ox, oy)
-                        _war_xs         = [None, None, None]
-                        _war_ws         = [0, 0, 0]
-                        _war_conf       = [0, 0, 0]
-                        _war_bottoms    = [None, None, None]
-                        _war_locked     = [False, False, False]
-                        _war_bot_locked = [False, False, False]
-                    if _war_manual():
-                        _war_xs, _war_ws, _war_bottoms = _war_geom_manual(
-                            w, h, ox, oy)
+                    if _GAME == "wartale":
+                        # Resolucao mudou: a geometria travada nao vale mais.
+                        if _war_dims_key != (w, h, ox, oy):
+                            _war_dims_key   = (w, h, ox, oy)
+                            _war_xs         = [None, None, None]
+                            _war_ws         = [0, 0, 0]
+                            _war_conf       = [0, 0, 0]
+                            _war_bottoms    = [None, None, None]
+                            _war_locked     = [False, False, False]
+                            _war_bot_locked = [False, False, False]
+                        if _war_manual():
+                            _war_xs, _war_ws, _war_bottoms = _war_geom_manual(
+                                w, h, ox, oy)
+                        else:
+                            found = _war_scan_bars(hdc_s, w, h, ox, oy)
+                            for _i, _v in enumerate(found):
+                                if _v is None or _war_locked[_i]:
+                                    continue
+                                if _v[1] <= _war_conf[_i]:
+                                    continue
+                                _war_conf[_i] = _v[1]
+                                _war_xs[_i] = _v[0]
+                                _war_ws[_i] = _v[2]
+                                if _v[1] >= _WAR_XLOCK_ROWS:
+                                    _war_locked[_i] = True
+                                    _log(f"[MON] war bar {_i} x={_v[0]} w={_v[2]} "
+                                         f"travado (coluna={_v[1]}px)")
+                        hp_x, sp_x, mp_x = _war_xs
                     else:
-                        found = _war_scan_bars(hdc_s, w, h, ox, oy)
-                        for _i, _v in enumerate(found):
-                            if _v is None or _war_locked[_i]:
-                                continue
-                            if _v[1] <= _war_conf[_i]:
-                                continue
-                            _war_conf[_i] = _v[1]
-                            _war_xs[_i] = _v[0]
-                            _war_ws[_i] = _v[2]
-                            if _v[1] >= _WAR_XLOCK_ROWS:
-                                _war_locked[_i] = True
-                                _log(f"[MON] war bar {_i} x={_v[0]} w={_v[2]} "
-                                     f"travado (coluna={_v[1]}px)")
-                    hp_x, sp_x, mp_x = _war_xs
+                        hp_x, sp_x, mp_x = _scan_hud(hdc_s, w, h, ox, oy)
                     _bar_xs = (hp_x, sp_x, mp_x)
-                    if not _war_manual():
+                    if _GAME == "wartale" and not _war_manual():
                         y_hint = oy + int(0.95 * h)
                         y_max  = oy + h - 1      # nunca varrer fora do jogo
                         for _bi, _code in enumerate('abc'):
@@ -2890,13 +2893,14 @@ def _probe_loop() -> None:
                             for _bi in range(3):
                                 if _war_bottoms[_bi] is None:
                                     _war_bottoms[_bi] = _base
-                    _g_hud_center = _hud_center(ox, oy, w, h, _war_xs,
-                                                _war_ws, _war_bottoms)
-                    _log(f"[MON] war xs={_war_xs} ws={_war_ws} "
-                         f"bottoms={_war_bottoms} "
-                         f"modo={'manual' if _war_manual() else 'auto'}")
+                    if _GAME == "wartale":
+                        _g_hud_center = _hud_center(ox, oy, w, h, _war_xs,
+                                                    _war_ws, _war_bottoms)
+                        _log(f"[MON] war xs={_war_xs} ws={_war_ws} "
+                             f"bottoms={_war_bottoms} "
+                             f"modo={'manual' if _war_manual() else 'auto'}")
                     _derivados = (_slots_derivados(_war_xs, _war_ws, _war_bottoms)
-                                  if ((w, h) not in _RES_PROFILES)
+                                  if (_GAME == "wartale" and (w, h) not in _RES_PROFILES)
                                   else None)
                     if _derivados is not None:
                         s1_pos, s2_pos, s3_pos = _derivados
@@ -2944,35 +2948,40 @@ def _probe_loop() -> None:
             # Per-tick: pixel-counting bar percentages + slot pixel reads
             hdc = user32.GetDC(None)
             try:
-                _manual = _war_manual()
+                if _GAME == "wartale":
+                    _manual = _war_manual()
 
-                def _war_read(i, bx, code):
-                    bot = _war_bottoms[i]
-                    if bx is None or bot is None or _war_ws[i] <= 0:
-                        return -1
-                    if _manual:
-                        top = oy + int((_ZA_R, _ZB_R, _ZC_R)[i][1] * h)
-                        return _war_bar_pct_manual(hdc, bx + _war_ws[i] // 2,
-                                                   top, bot, _WAR_BARS[code])
-                    return _war_bar_pct(hdc, bx, _war_ws[i], bot,
-                                        _WAR_BARS[code])
-                hp_pct = _war_read(0, hp_x, 'a')
-                if _rapido and (_dbg_tick % _POT_AUX_EVERY):
-                    sp_pct, mp_pct = _sp_ant, _mp_ant
+                    def _war_read(i, bx, code):
+                        bot = _war_bottoms[i]
+                        if bx is None or bot is None or _war_ws[i] <= 0:
+                            return -1
+                        if _manual:
+                            top = oy + int((_ZA_R, _ZB_R, _ZC_R)[i][1] * h)
+                            return _war_bar_pct_manual(hdc, bx + _war_ws[i] // 2,
+                                                       top, bot, _WAR_BARS[code])
+                        return _war_bar_pct(hdc, bx, _war_ws[i], bot,
+                                            _WAR_BARS[code])
+                    hp_pct = _war_read(0, hp_x, 'a')
+                    if _rapido and (_dbg_tick % _POT_AUX_EVERY):
+                        sp_pct, mp_pct = _sp_ant, _mp_ant
+                    else:
+                        sp_pct = _war_read(1, sp_x, 'b')
+                        mp_pct = _war_read(2, mp_x, 'c')
+                    _sp_ant, _mp_ant = sp_pct, mp_pct
+                    if _WAR_DIAG and time.monotonic() >= _next_diag:
+                        _next_diag = time.monotonic() + _WAR_DIAG_PERIOD
+                        _log(f"[SPD] --- hp={hp_pct}% sp={sp_pct}% mp={mp_pct}% ---")
+                        for _di, _dc in enumerate('abc'):
+                            if (_bar_xs[_di] is not None and _war_ws[_di] > 0
+                                    and _war_bottoms[_di] is not None):
+                                _war_diag(hdc, _dc, _bar_xs[_di], _war_ws[_di],
+                                          _war_bottoms[_di],
+                                          top_y=(oy + int((_ZA_R, _ZB_R, _ZC_R)[_di][1] * h)
+                                                 if _manual else None))
                 else:
-                    sp_pct = _war_read(1, sp_x, 'b')
-                    mp_pct = _war_read(2, mp_x, 'c')
-                _sp_ant, _mp_ant = sp_pct, mp_pct
-                if _WAR_DIAG and time.monotonic() >= _next_diag:
-                    _next_diag = time.monotonic() + _WAR_DIAG_PERIOD
-                    _log(f"[SPD] --- hp={hp_pct}% sp={sp_pct}% mp={mp_pct}% ---")
-                    for _di, _dc in enumerate('abc'):
-                        if (_bar_xs[_di] is not None and _war_ws[_di] > 0
-                                and _war_bottoms[_di] is not None):
-                            _war_diag(hdc, _dc, _bar_xs[_di], _war_ws[_di],
-                                      _war_bottoms[_di],
-                                      top_y=(oy + int((_ZA_R, _ZB_R, _ZC_R)[_di][1] * h)
-                                             if _manual else None))
+                    hp_pct = _bar_pct(hdc, hp_x, _ZA_R, h, oy, _sig_a)
+                    sp_pct = _bar_pct(hdc, sp_x, _ZB_R, h, oy, _sig_b)
+                    mp_pct = _bar_pct(hdc, mp_x, _ZC_R, h, oy, _sig_c)
                 s1_c = _read_px(hdc, *s1_pos)
                 s2_c = _read_px(hdc, *s2_pos)
                 s3_c = _read_px(hdc, *s3_pos)
@@ -3664,7 +3673,7 @@ def main() -> None:
         capture_ratio=_capture_ratio,
         save_mapping=_save_resolution_mapping,
         map_inventory=True,
-        war_bars_opt=True,
+        war_bars_opt=(_GAME == "wartale"),
         buff_labels=_BUFF_LABELS,
         buff_mapped=_buff_mapped,
     )
