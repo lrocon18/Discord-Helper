@@ -213,12 +213,9 @@ def _is_active() -> bool:
 def _repot_eta() -> float | None:
     """Segundos (de bot ativo) ate o proximo repot preventivo, pra HUD.
 
-    None  = nao se aplica a este jogo
     -1.0  = repot acontecendo agora
     >= 0  = quanto falta
     """
-    if _GAME != "wartale":
-        return None
     if state.repotting:
         return -1.0
     return max(0.0, state.next_repot_at - state.run_secs)
@@ -639,7 +636,7 @@ def _apply_resolution_profile(w: int, h: int) -> tuple | None:
     # Opcionais — profiles antigos (mapeados antes do repot) nao tem essas chaves.
     _RA_R = p.get('RA'); _RB_R = p.get('RB'); _RC_R = p.get('RC')
     _CUR_PROFILE = target
-    if (_GAME == "wartale" and not _ZMAP_OK
+    if (not _ZMAP_OK
             and getattr(_settings, "war_bars_manual", False)):
         _log(f"[CFG] barras manuais pedidas, mas {w}x{h} nao tem ZA/ZB/ZC "
              f"(profile aplicado: {target[0]}x{target[1]}) — seguindo no "
@@ -1981,7 +1978,7 @@ def _war_manual() -> bool:
     faria o macro ler o ratio default do PT EU, que aponta pra outro lugar da
     tela. Sem o mapeamento a funcao devolve False e o automatico assume.
     """
-    return (_GAME == "wartale" and _ZMAP_OK
+    return (_ZMAP_OK
             and bool(getattr(_settings, "war_bars_manual", False)))
 
 
@@ -2431,46 +2428,23 @@ def _run_sync() -> None:
     # (o right-click que confirma a skill viraria ataque sobre um monstro); no
     # Wartale, que agora confirma so por teclado, e o cursor fora do caminho.
     _mouse_orig = _park_mouse()
-    # Wartale: cada skill do rebuff entra com a PROPRIA tecla martelada durante
-    # a janela de cast inteira — nao ha mais right-click aqui. PT EU segue no
-    # double-click unico + espera.
-    _war = _GAME == "wartale"
     _passo_atual = ['']      # qual key esta na janela de cast agora
 
     def _cast_window(secs: float) -> None:
-        """Consome `secs` segundos confirmando o cast: no Wartale martelando a
-        tecla do proprio passo, no PT EU double-click + espera. Aborta na hora
-        se a vida cair — o spam segura a serial, e segurar a serial atrasa a
-        pot."""
-        if _war:
-            tecla = _passo_atual[0]
-            n = _spam_key(_ic, tecla, secs, abortar=_hp_emergencia)
-            _log(f"[SYNC] cast window {secs:.2f}s — {n} teclas {tecla}")
-        else:
-            _human_click(_ic, double=True, right=True)
-            fim = time.monotonic() + secs
-            while time.monotonic() < fim and not state.stop:
-                if _hp_emergencia():
-                    return
-                time.sleep(0.02)
+        """Consome `secs` segundos confirmando o cast martelando a tecla do
+        proprio passo. Aborta na hora se a vida cair."""
+        tecla = _passo_atual[0]
+        n = _spam_key(_ic, tecla, secs, abortar=_hp_emergencia)
+        _log(f"[SYNC] cast window {secs:.2f}s — {n} teclas {tecla}")
 
     try:
-        # Wartale: 'A' fica pressionado do inicio ao fim do ciclo. Dentro do
-        # try pra que o finally solte a tecla haja o que houver — inclusive se
-        # o ciclo abortar por vida no primeiro passo.
-        if _war:
-            _reb_hold()
-            _log(f"[SYNC] tecla {_SYNC_HOLD_KEY.upper()} segurada durante o rebuff")
+        _reb_hold()
+        _log(f"[SYNC] tecla {_SYNC_HOLD_KEY.upper()} segurada durante o rebuff")
 
-        # O rebuff e uma SEQUENCIA RETOMAVEL. Antes era um bloco corrido de ~8s
-        # em que o personagem parava de atacar e so castava — com a vida caindo,
-        # ele morria no meio. Agora, antes de cada passo, o ciclo espera a vida
-        # voltar; a pot roda no probe loop, que nunca foi bloqueado pelo sync.
-        # Ao voltar, retoma do passo em que estava em vez de recomecar.
         passos = [('f5', lambda: max(0.6, random.gauss(_SYNC_PAUSE, 0.15)))]
         for _k in ('f6', 'f7', 'f8'):
             passos.append((_k, lambda: random.uniform(1.0, 1.3)))
-        passos.append(('f1', lambda: (random.uniform(0.45, 0.80) if _war else 0.0)))
+        passos.append(('f1', lambda: random.uniform(0.45, 0.80)))
 
         i = 0
         while i < len(passos) and not state.stop:
@@ -2583,12 +2557,7 @@ def _buff_monitor() -> None:
                 # ja consulta, entao levantar aqui para idle_tick e aux_loop.
                 state.syncing = True
                 orig = _park_mouse()
-                # Recast avulso e um cast de buff igual aos do _run_sync, entao
-                # segue a mesma regra no Wartale: 'A' preso e confirmacao pela
-                # propria tecla, sem right-click.
-                _war_b = _GAME == "wartale"
-                if _war_b:
-                    _reb_hold()
+                _reb_hold()
                 try:
                     _ic.send_key(key, hold_sec=_human_hold())
                     time.sleep(random.uniform(0.12, 0.22))
@@ -2596,11 +2565,7 @@ def _buff_monitor() -> None:
                     faltas[b] = 0
                     espera = max(_BUFF_CAST_WAIT,
                                  random.gauss(_BUFF_CAST_WAIT, 0.2))
-                    if _war_b:
-                        _spam_key(_ic, key, espera)
-                    else:
-                        _human_click(_ic, double=False, right=True)
-                        time.sleep(espera)
+                    _spam_key(_ic, key, espera)
                     _buff_back_to_main()
                 finally:
                     if _war_b:
@@ -2664,7 +2629,7 @@ def _repot_slot(slot_idx: int, slot_pos: tuple | None = None) -> bool:
     Roda INLINE no _probe_loop (thread unica) e levanta state.repotting, entao
     nenhuma outra thread manda tecla/click enquanto o SHIFT esta segurado.
     """
-    if _GAME != "wartale" or _ic is None:
+    if _ic is None:
         return False
     ratio = _repot_ratio(slot_idx)
     if ratio is None:
@@ -2760,7 +2725,7 @@ def _repot_todos() -> int:
     tentativas numa sessao, zero slots repostos), entao a passada periodica
     nao pode depender dela.
     """
-    if _GAME != "wartale" or _ic is None:
+    if _ic is None:
         return 0
     alvos = [(i, _repot_ratio(i)) for i in range(3)]
     alvos = [(i, r) for i, r in alvos if r is not None]
@@ -2879,56 +2844,35 @@ def _probe_loop() -> None:
                     _log(f"[CFG] resolution {w}x{h} -> profile {applied[0]}x{applied[1]}")
                 hdc_s = user32.GetDC(None)
                 try:
-                    if _GAME == "wartale":
-                        # Resolucao mudou: a geometria travada nao vale mais.
-                        if _war_dims_key != (w, h, ox, oy):
-                            _war_dims_key   = (w, h, ox, oy)
-                            _war_xs         = [None, None, None]
-                            _war_ws         = [0, 0, 0]
-                            _war_conf       = [0, 0, 0]
-                            _war_bottoms    = [None, None, None]
-                            _war_locked     = [False, False, False]
-                            _war_bot_locked = [False, False, False]
-                        if _war_manual():
-                            # Manual: a geometria inteira (x, largura e base) sai
-                            # do que o usuario clicou no wizard. Nao roda scan
-                            # nenhum — nao ha o que detectar, e um scan aqui so
-                            # poderia estragar o mapeamento.
-                            _war_xs, _war_ws, _war_bottoms = _war_geom_manual(
-                                w, h, ox, oy)
-                        else:
-                            # x vem da imagem, so MELHORA e depois TRAVA.
-                            #
-                            # Antes qualquer deteccao sobrescrevia a anterior. Com
-                            # a barra baixa a confianca nao alcancava o minimo pra
-                            # travar, entao ela seguia redetectando — e num ciclo
-                            # agarrou ruido: o x da HP pulou de 879 (conf 56) pra
-                            # 769 com coluna vazia, e a leitura zerou com o
-                            # personagem vivo, sem pot. Agora uma geometria so cede
-                            # lugar a outra de confianca MAIOR, entao lixo fraco
-                            # nunca derruba uma leitura que estava funcionando.
-                            found = _war_scan_bars(hdc_s, w, h, ox, oy)
-                            for _i, _v in enumerate(found):
-                                if _v is None or _war_locked[_i]:
-                                    continue
-                                if _v[1] <= _war_conf[_i]:
-                                    continue
-                                _war_conf[_i] = _v[1]
-                                _war_xs[_i] = _v[0]
-                                _war_ws[_i] = _v[2]
-                                if _v[1] >= _WAR_XLOCK_ROWS:
-                                    _war_locked[_i] = True
-                                    _log(f"[MON] war bar {_i} x={_v[0]} w={_v[2]} "
-                                         f"travado (coluna={_v[1]}px)")
-                        hp_x, sp_x, mp_x = _war_xs
+                    # Resolucao mudou: a geometria travada nao vale mais.
+                    if _war_dims_key != (w, h, ox, oy):
+                        _war_dims_key   = (w, h, ox, oy)
+                        _war_xs         = [None, None, None]
+                        _war_ws         = [0, 0, 0]
+                        _war_conf       = [0, 0, 0]
+                        _war_bottoms    = [None, None, None]
+                        _war_locked     = [False, False, False]
+                        _war_bot_locked = [False, False, False]
+                    if _war_manual():
+                        _war_xs, _war_ws, _war_bottoms = _war_geom_manual(
+                            w, h, ox, oy)
                     else:
-                        hp_x, sp_x, mp_x = _scan_hud(hdc_s, w, h, ox, oy)
+                        found = _war_scan_bars(hdc_s, w, h, ox, oy)
+                        for _i, _v in enumerate(found):
+                            if _v is None or _war_locked[_i]:
+                                continue
+                            if _v[1] <= _war_conf[_i]:
+                                continue
+                            _war_conf[_i] = _v[1]
+                            _war_xs[_i] = _v[0]
+                            _war_ws[_i] = _v[2]
+                            if _v[1] >= _WAR_XLOCK_ROWS:
+                                _war_locked[_i] = True
+                                _log(f"[MON] war bar {_i} x={_v[0]} w={_v[2]} "
+                                     f"travado (coluna={_v[1]}px)")
+                    hp_x, sp_x, mp_x = _war_xs
                     _bar_xs = (hp_x, sp_x, mp_x)
-                    # Wartale: acha a BASE de cada barra pela propria imagem.
-                    # Achou uma vez, guarda — o HUD e desenhado em pixel fixo,
-                    # entao a geometria nao muda na sessao. O cache tambem
-                    # cobre o caso "barra em 0%", quando nao ha o que detectar.
-                    if _GAME == "wartale" and not _war_manual():
+                    if not _war_manual():
                         y_hint = oy + int(0.95 * h)
                         y_max  = oy + h - 1      # nunca varrer fora do jogo
                         for _bi, _code in enumerate('abc'):
@@ -2938,35 +2882,21 @@ def _probe_loop() -> None:
                                                    y_hint, y_max, _WAR_BARS[_code])
                             if got is not None:
                                 _war_bottoms[_bi] = got
-                                # Base achada com x ja confiavel: congela junto.
                                 if _war_locked[_bi]:
                                     _war_bot_locked[_bi] = True
-                        # Barra que subiu com pouquissimo fill (1-2 linhas) nao
-                        # da pra localizar sozinha. As 3 compartilham a mesma
-                        # baseline (nos profiles mapeados a diferenca entre ZA,
-                        # ZB e ZC fica em ~1px), entao herda a mediana das que
-                        # ja foram achadas. Deteccao real sobrescreve depois.
                         _known = [b for b in _war_bottoms if b is not None]
                         if _known:
                             _base = sorted(_known)[len(_known) // 2]
                             for _bi in range(3):
                                 if _war_bottoms[_bi] is None:
                                     _war_bottoms[_bi] = _base
-                    # Centro da HUD (onde o rebuff estaciona o mouse) sai da
-                    # geometria das barras nos DOIS modos — fora do bloco acima,
-                    # senao o manual nunca o calcularia e o park iria pro nada.
-                    if _GAME == "wartale":
-                        _g_hud_center = _hud_center(ox, oy, w, h, _war_xs,
-                                                    _war_ws, _war_bottoms)
-                        _log(f"[MON] war xs={_war_xs} ws={_war_ws} "
-                             f"bottoms={_war_bottoms} "
-                             f"modo={'manual' if _war_manual() else 'auto'}")
-                    # Resolucao exatamente mapeada: usa o que o usuario mapeou.
-                    # Qualquer outra: DERIVA da barra, porque o ratio de uma
-                    # resolucao vizinha aponta pro lugar errado numa HUD de
-                    # pixel fixo — era o que travava o pot no notebook.
+                    _g_hud_center = _hud_center(ox, oy, w, h, _war_xs,
+                                                _war_ws, _war_bottoms)
+                    _log(f"[MON] war xs={_war_xs} ws={_war_ws} "
+                         f"bottoms={_war_bottoms} "
+                         f"modo={'manual' if _war_manual() else 'auto'}")
                     _derivados = (_slots_derivados(_war_xs, _war_ws, _war_bottoms)
-                                  if (_GAME == "wartale" and (w, h) not in _RES_PROFILES)
+                                  if ((w, h) not in _RES_PROFILES)
                                   else None)
                     if _derivados is not None:
                         s1_pos, s2_pos, s3_pos = _derivados
@@ -3014,53 +2944,35 @@ def _probe_loop() -> None:
             # Per-tick: pixel-counting bar percentages + slot pixel reads
             hdc = user32.GetDC(None)
             try:
-                if _GAME == "wartale":
-                    # Geometria do asset: altura constante + x/base cacheados.
-                    # Enquanto a barra nunca foi localizada, -1 = "leitura
-                    # indisponivel" e nenhum pot dispara as cegas.
-                    _manual = _war_manual()
+                _manual = _war_manual()
 
-                    def _war_read(i, bx, code):
-                        bot = _war_bottoms[i]
-                        if bx is None or bot is None or _war_ws[i] <= 0:
-                            return -1
-                        if _manual:
-                            # Topo mapeado: a janela e a que o usuario clicou,
-                            # nao a altura fixa do asset.
-                            top = oy + int((_ZA_R, _ZB_R, _ZC_R)[i][1] * h)
-                            return _war_bar_pct_manual(hdc, bx + _war_ws[i] // 2,
-                                                       top, bot, _WAR_BARS[code])
-                        return _war_bar_pct(hdc, bx, _war_ws[i], bot,
-                                            _WAR_BARS[code])
-                    # HP e lido SEMPRE. SP/MP so a cada _POT_AUX_EVERY ticks
-                    # quando o loop esta acelerado: ler as tres custa ~17ms e
-                    # so a vida mata, entao gastar esse tempo com as outras
-                    # duas atrasa justamente a leitura critica. No ritmo
-                    # ocioso (50ms) le as tres, como antes.
-                    hp_pct = _war_read(0, hp_x, 'a')
-                    if _rapido and (_dbg_tick % _POT_AUX_EVERY):
-                        sp_pct, mp_pct = _sp_ant, _mp_ant
-                    else:
-                        sp_pct = _war_read(1, sp_x, 'b')
-                        mp_pct = _war_read(2, mp_x, 'c')
-                    _sp_ant, _mp_ant = sp_pct, mp_pct
-                    # Diagnostico periodico das 3 barras. HP e MP entram como
-                    # controle: eles ja potam certo, entao o mapa deles mostra
-                    # como e um mapa saudavel pra comparar com o da stamina.
-                    if _WAR_DIAG and time.monotonic() >= _next_diag:
-                        _next_diag = time.monotonic() + _WAR_DIAG_PERIOD
-                        _log(f"[SPD] --- hp={hp_pct}% sp={sp_pct}% mp={mp_pct}% ---")
-                        for _di, _dc in enumerate('abc'):
-                            if (_bar_xs[_di] is not None and _war_ws[_di] > 0
-                                    and _war_bottoms[_di] is not None):
-                                _war_diag(hdc, _dc, _bar_xs[_di], _war_ws[_di],
-                                          _war_bottoms[_di],
-                                          top_y=(oy + int((_ZA_R, _ZB_R, _ZC_R)[_di][1] * h)
-                                                 if _manual else None))
+                def _war_read(i, bx, code):
+                    bot = _war_bottoms[i]
+                    if bx is None or bot is None or _war_ws[i] <= 0:
+                        return -1
+                    if _manual:
+                        top = oy + int((_ZA_R, _ZB_R, _ZC_R)[i][1] * h)
+                        return _war_bar_pct_manual(hdc, bx + _war_ws[i] // 2,
+                                                   top, bot, _WAR_BARS[code])
+                    return _war_bar_pct(hdc, bx, _war_ws[i], bot,
+                                        _WAR_BARS[code])
+                hp_pct = _war_read(0, hp_x, 'a')
+                if _rapido and (_dbg_tick % _POT_AUX_EVERY):
+                    sp_pct, mp_pct = _sp_ant, _mp_ant
                 else:
-                    hp_pct = _bar_pct(hdc, hp_x, _ZA_R, h, oy, _sig_a)
-                    sp_pct = _bar_pct(hdc, sp_x, _ZB_R, h, oy, _sig_b)
-                    mp_pct = _bar_pct(hdc, mp_x, _ZC_R, h, oy, _sig_c)
+                    sp_pct = _war_read(1, sp_x, 'b')
+                    mp_pct = _war_read(2, mp_x, 'c')
+                _sp_ant, _mp_ant = sp_pct, mp_pct
+                if _WAR_DIAG and time.monotonic() >= _next_diag:
+                    _next_diag = time.monotonic() + _WAR_DIAG_PERIOD
+                    _log(f"[SPD] --- hp={hp_pct}% sp={sp_pct}% mp={mp_pct}% ---")
+                    for _di, _dc in enumerate('abc'):
+                        if (_bar_xs[_di] is not None and _war_ws[_di] > 0
+                                and _war_bottoms[_di] is not None):
+                            _war_diag(hdc, _dc, _bar_xs[_di], _war_ws[_di],
+                                      _war_bottoms[_di],
+                                      top_y=(oy + int((_ZA_R, _ZB_R, _ZC_R)[_di][1] * h)
+                                             if _manual else None))
                 s1_c = _read_px(hdc, *s1_pos)
                 s2_c = _read_px(hdc, *s2_pos)
                 s3_c = _read_px(hdc, *s3_pos)
@@ -3149,63 +3061,44 @@ def _probe_loop() -> None:
             # nunca competir com o pot pela serial. Backoff exponencial impede
             # loop infinito quando a mochila tambem esta sem pocao.
             did_repot = False
-            if _GAME == "wartale":
-                # Passada preventiva a cada _REPOT_ALL_EVERY de bot ativo,
-                # independente do que os slots estejam lendo. Se cair durante o
-                # rebuff, espera o proximo tick — next_repot_at so avanca
-                # quando a passada realmente roda, entao ela nao e perdida.
-                if (state.run_secs >= state.next_repot_at
-                        and not state.syncing and _can_probe()):
-                    if _repot_todos():
-                        _log(f"[INV] repot preventivo feito aos "
-                             f"{state.run_secs / 60.0:.0f} min de bot ativo")
-                        state.next_repot_at = state.run_secs + _REPOT_ALL_EVERY
-                        # ~8s se passaram: barras e slots lidos acima sao
-                        # passado, e cair no repot por slot vazio abriria a
-                        # mochila de novo no mesmo tick. Re-le tudo.
-                        _next_refresh = 0.0
-                        continue
-                    # Nao rolou (janela sem foco, pocoes nao mapeadas). Nao
-                    # queima a janela dos 30 min por causa de um alt-tab —
-                    # tenta de novo logo, sem logar pra nao encher o arquivo.
-                    state.next_repot_at = state.run_secs + 30.0
-                now_r = time.monotonic()
-                for _i in range(3):
-                    if not _empty(_slot_empty_tmpl[_i], (s1_c, s2_c, s3_c)[_i]):
-                        # Slot com pocao: zera a janela de confirmacao e o
-                        # backoff (o ultimo repot funcionou).
-                        empty_since[_i] = 0.0
-                        repot_tries[_i] = 0
-                        continue
-                    if empty_since[_i] == 0.0:
-                        empty_since[_i] = now_r
-                    # state.syncing: o rebuff segura o 'A' e martela F-keys. Um
-                    # SHIFT+N no meio disso vira combinacao com as duas e mexe
-                    # item na mochila. Adiar ~8s nao custa nada — o slot vazio
-                    # continua vazio e o proximo tick tenta de novo.
-                    if (now_r - empty_since[_i] < _REPOT_CONFIRM
-                            or _repot_ratio(_i) is None
-                            or state.syncing
-                            or not _can_probe()):
-                        continue
-                    cd = min(_REPOT_CD_MAX,
-                             _REPOT_CD * (_REPOT_BACKOFF ** repot_tries[_i]))
-                    if now_r - last_repot[_i] < cd:
-                        continue
-                    _log(f"[INV] slot {_i} vazio confirmado: "
-                         f"tmpl={_slot_empty_tmpl[_i]} "
-                         f"px={(s1_c, s2_c, s3_c)[_i]}")
-                    fired_repot = _repot_slot(
-                        _i, slot_pos=(s1_pos, s2_pos, s3_pos)[_i])
-                    last_repot[_i]  = time.monotonic()
-                    empty_since[_i] = 0.0
-                    if fired_repot:
-                        repot_tries[_i] = min(repot_tries[_i] + 1, 8)
-                    # Reavalia o template do slot no proximo tick (o cache de
-                    # 5s ainda diria "vazio" mesmo com a pocao ja reposta).
+            if (state.run_secs >= state.next_repot_at
+                    and not state.syncing and _can_probe()):
+                if _repot_todos():
+                    _log(f"[INV] repot preventivo feito aos "
+                         f"{state.run_secs / 60.0:.0f} min de bot ativo")
+                    state.next_repot_at = state.run_secs + _REPOT_ALL_EVERY
                     _next_refresh = 0.0
-                    did_repot = True
-                    break   # um repot por tick — dims/estado ja estao velhos
+                    continue
+                state.next_repot_at = state.run_secs + 30.0
+            now_r = time.monotonic()
+            for _i in range(3):
+                if not _empty(_slot_empty_tmpl[_i], (s1_c, s2_c, s3_c)[_i]):
+                    empty_since[_i] = 0.0
+                    repot_tries[_i] = 0
+                    continue
+                if empty_since[_i] == 0.0:
+                    empty_since[_i] = now_r
+                if (now_r - empty_since[_i] < _REPOT_CONFIRM
+                        or _repot_ratio(_i) is None
+                        or state.syncing
+                        or not _can_probe()):
+                    continue
+                cd = min(_REPOT_CD_MAX,
+                         _REPOT_CD * (_REPOT_BACKOFF ** repot_tries[_i]))
+                if now_r - last_repot[_i] < cd:
+                    continue
+                _log(f"[INV] slot {_i} vazio confirmado: "
+                     f"tmpl={_slot_empty_tmpl[_i]} "
+                     f"px={(s1_c, s2_c, s3_c)[_i]}")
+                fired_repot = _repot_slot(
+                    _i, slot_pos=(s1_pos, s2_pos, s3_pos)[_i])
+                last_repot[_i]  = time.monotonic()
+                empty_since[_i] = 0.0
+                if fired_repot:
+                    repot_tries[_i] = min(repot_tries[_i] + 1, 8)
+                _next_refresh = 0.0
+                did_repot = True
+                break   # um repot por tick — dims/estado ja estao velhos
 
             # O ciclo de repot leva ~4s: as barras lidas acima sao passado.
             # Volta pro topo e re-le antes de decidir qualquer pot.
@@ -3770,10 +3663,8 @@ def main() -> None:
         get_resolution=_current_resolution,
         capture_ratio=_capture_ratio,
         save_mapping=_save_resolution_mapping,
-        # Wartale: wizard ganha 3 passos extras (pocoes no inventario) que
-        # alimentam o repot automatico.
-        map_inventory=(_GAME == "wartale"),
-        war_bars_opt=(_GAME == "wartale"),
+        map_inventory=True,
+        war_bars_opt=True,
         buff_labels=_BUFF_LABELS,
         buff_mapped=_buff_mapped,
     )
