@@ -3361,6 +3361,177 @@ def _camera_loop() -> None:
         _cam_release()
 
 
+def _habit_wait(secs: float) -> bool:
+    """Espera `secs` segundos interrompendo se parar, perder foco ou HP critico.
+    Retorna True se completou sem interrupcao."""
+    fim = time.monotonic() + secs
+    while time.monotonic() < fim and not state.stop:
+        if (not state.active or state.hp_critical
+                or state.syncing or state.repotting
+                or not _target_window_focused()):
+            return False
+        time.sleep(0.05)
+    return not state.stop
+
+
+def _habit_loot_peek() -> None:
+    """Cacoete 1: segura 'A' por ~0.7-2.4s pra olhar drops no chao e solta."""
+    if _ic is None:
+        return
+    held = False
+    ok = False
+    try:
+        _ic.key_down(_SYNC_HOLD_KEY)
+        held = True
+        ok = _habit_wait(random.uniform(0.7, 2.4))
+    finally:
+        if held:
+            try:
+                _ic.key_up(_SYNC_HOLD_KEY)
+            except Exception:
+                pass
+    if ok and random.random() < 0.25 and _can_tick() and not state.hp_critical:
+        time.sleep(random.uniform(0.18, 0.42))
+        held = False
+        try:
+            _ic.key_down(_SYNC_HOLD_KEY)
+            held = True
+            _habit_wait(random.uniform(0.25, 0.65))
+        finally:
+            if held:
+                try:
+                    _ic.key_up(_SYNC_HOLD_KEY)
+                except Exception:
+                    pass
+    _log("[HABIT] loot peek (A)")
+
+
+def _habit_bag_peek() -> None:
+    """Cacoete 2: abre e fecha o inventario ('V') quando HP esta seguro."""
+    if _ic is None:
+        return
+    if state.hp_pct >= 0 and state.hp_pct < 75:
+        return
+    _cam_release()
+    time.sleep(0.05)
+    opened = False
+    try:
+        _ic.send_key('v', hold_sec=_human_hold())
+        opened = True
+        if _habit_wait(random.uniform(0.6, 1.4)):
+            if random.random() < 0.50:
+                dx = random.choice((-1, 1)) * random.randint(15, 45)
+                dy = random.randint(-20, 20)
+                _human_move(_ic, dx, dy,
+                            steps=random.randint(6, 10),
+                            total_ms=random.uniform(70.0, 140.0))
+                _habit_wait(random.uniform(0.4, 1.3))
+    finally:
+        if opened:
+            try:
+                _ic.send_key('v', hold_sec=_human_hold())
+            except Exception:
+                pass
+    _log("[HABIT] bag peek (V)")
+
+
+def _habit_cam_nudge() -> None:
+    """Cacoete 3: micro-ajuste de camera nas setas (se cam_rotate estiver off)."""
+    if _ic is None or getattr(_settings, "cam_rotate", False):
+        return
+    side = random.choice(('left', 'right'))
+    held = False
+    ok = False
+    try:
+        _ic.key_down(side)
+        held = True
+        ok = _habit_wait(random.uniform(0.15, 0.45))
+    finally:
+        if held:
+            try:
+                _ic.key_up(side)
+            except Exception:
+                pass
+    if ok and random.random() < 0.30 and _can_tick() and not state.hp_critical:
+        opp = 'right' if side == 'left' else 'left'
+        time.sleep(random.uniform(0.10, 0.25))
+        held = False
+        try:
+            _ic.key_down(opp)
+            held = True
+            _habit_wait(random.uniform(0.08, 0.20))
+        finally:
+            if held:
+                try:
+                    _ic.key_up(opp)
+                except Exception:
+                    pass
+    _log(f"[HABIT] cam nudge ({side})")
+
+
+def _habit_mouse_wander() -> None:
+    """Cacoete 4: passeio ocioso de mouse (sem clicar) e retorno."""
+    if _ic is None:
+        return
+    orig = _cursor_pos()
+    if orig is None:
+        return
+    dx = random.choice((-1, 1)) * random.randint(30, 80)
+    dy = random.choice((-1, 1)) * random.randint(15, 55)
+    _human_move(_ic, dx, dy,
+                steps=random.randint(8, 14),
+                total_ms=random.uniform(90.0, 190.0))
+    _habit_wait(random.uniform(0.4, 1.2))
+    if not state.stop and state.active:
+        _move_cursor_to(_ic, orig[0], orig[1])
+    _log("[HABIT] mouse wander")
+
+
+def _habit_distraction() -> None:
+    """Cacoete 5: pausa curta de distracao (2-6s) sem afetar pot."""
+    pause = random.uniform(2.0, 6.0)
+    with state.lock:
+        state.user_mouse_until = max(
+            state.user_mouse_until, time.monotonic() + pause
+        )
+    _log(f"[HABIT] distraction pause ({pause:.1f}s)")
+
+
+def _habit_loop() -> None:
+    """Executa cacoetes humanos espacados e independentes enquanto o bot esta
+    ativo e ocioso (nunca compete com pot, rebuff ou repot)."""
+    specs = (
+        ("loot",        45.0,  180.0, _habit_loot_peek),
+        ("bag",        180.0,  600.0, _habit_bag_peek),
+        ("cam",         60.0,  240.0, _habit_cam_nudge),
+        ("wander",      60.0,  180.0, _habit_mouse_wander),
+        ("distract",    90.0,  300.0, _habit_distraction),
+    )
+    now = time.monotonic()
+    next_at = {
+        name: now + random.uniform(lo * 0.4, hi * 0.8)
+        for name, lo, hi, _ in specs
+    }
+    ranges = {name: (lo, hi) for name, lo, hi, _ in specs}
+    funcs = {name: fn for name, _, _, fn in specs}
+
+    while not state.stop:
+        time.sleep(0.5)
+        if not (_can_tick() and state.ready) or state.hp_critical:
+            continue
+        now = time.monotonic()
+        due = [name for name, t in next_at.items() if now >= t]
+        if not due:
+            continue
+        pick = random.choice(due)
+        lo, hi = ranges[pick]
+        next_at[pick] = now + random.uniform(lo, hi)
+        try:
+            funcs[pick]()
+        except Exception as e:
+            _log(f"[ERR] habit {pick}: {type(e).__name__}: {e}")
+
+
 def _watchdog_loop() -> None:
     """Desliga o macro se a janela do jogo desaparecer.
 
@@ -3690,6 +3861,7 @@ def main() -> None:
     threading.Thread(target=_aux_loop,        daemon=True, name=_tname()).start()
     threading.Thread(target=_buff_monitor,    daemon=True, name=_tname()).start()
     threading.Thread(target=_camera_loop,     daemon=True, name=_tname()).start()
+    threading.Thread(target=_habit_loop,      daemon=True, name=_tname()).start()
     threading.Thread(target=_watchdog_loop,   daemon=True, name=_tname()).start()
 
     _log("[SVC] hotkeys register (RegisterHotKey)")
