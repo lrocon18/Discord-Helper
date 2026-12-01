@@ -83,7 +83,8 @@ class Settings:
     rebuff_minutes:  int  = 7    # 5..10
     start_with_buff: bool = True
     # Intervalo do double-click (autoclick p/ manter o boneco batendo).
-    # Opcoes: 1, 3, 7, 10, 12, 15s. Jitter escala com a base (micro em <=2s).
+    # Opcoes: 1, 3, 7, 10, 12, 15s ou 0 ("humanizado": ~20-60s).
+    autoclick_enabled: bool = True
     autoclick_secs: int = 10
     # CAMERA — gira a tela pra direita enquanto o bot roda (skills targetaveis)
     cam_rotate: bool = False
@@ -1212,14 +1213,38 @@ def _f1_teclado() -> bool:
     return str(getattr(_settings, "skill_f1_mode", "mouse")).lower() == "teclado"
 
 
+_last_click_style = ""
+
+
+def _shift_right_click(ic) -> None:
+    """Segura SHIFT, da 1 right-click humanizado e solta SHIFT no finally."""
+    if ic is None:
+        return
+    _sleep_human(0.035, 0.095)
+    ic.key_down('shift')
+    try:
+        time.sleep(random.uniform(0.045, 0.115))
+        ic.send_mouse_click(double=False, right=True, jitter=False)
+        time.sleep(random.uniform(0.050, 0.125))
+    finally:
+        try:
+            ic.key_up('shift')
+        except Exception:
+            pass
+
+
 def _confirma_principal(ic) -> None:
     """Mantem a skill principal batendo, no modo configurado.
 
-    mouse   -> variacao organica em torno do double right-click (principalmente
-               double nativo, mas com variacoes ocasionais de intervalo duplo
-               manual ou burst curto + micro-drift anti-heatmap)
+    mouse   -> movimento pre-clique + variacao entre:
+                 - double right-click (~38%)
+                 - SHIFT + 1 right-click (~35%)
+                 - 2 cliques separados (~13%)
+                 - rajada de 3-4 cliques (~14%)
+               com regra anti-repeticao para nao encadear rajadas iguais.
     teclado -> a propria F1 batida duas vezes, com intervalo humano
     """
+    global _last_click_style
     if ic is None:
         return
     if _f1_teclado():
@@ -1230,20 +1255,34 @@ def _confirma_principal(ic) -> None:
 
     _move_before_combat_click(ic)
 
-    roll = random.random()
-    if roll < 0.80:
-        # Padrao principal: double right-click com jitter interno
+    # Pesos base favorecendo double e SHIFT + 1 click
+    styles = ("double", "shift", "split2", "burst")
+    if _last_click_style == "burst":
+        weights = (45, 38, 17, 0)
+    elif _last_click_style == "shift":
+        # Ainda permite repetir ocasionalmente, mas reduz peso logo apos uso
+        weights = (48, 18, 18, 16)
+    else:
+        weights = (38, 35, 13, 14)
+
+    style = random.choices(styles, weights=weights, k=1)[0]
+    _last_click_style = style
+
+    if style == "double":
         _human_click(ic, double=True, right=True, jitter=True, drift=False)
-    elif roll < 0.93:
-        # Dois cliques separados com pausa levemente mais longa e micro-drift entre eles
+    elif style == "shift":
+        _shift_right_click(ic)
+    elif style == "split2":
         _human_click(ic, double=False, right=True, jitter=True, drift=False)
         time.sleep(random.uniform(0.11, 0.24))
         _human_click(ic, double=False, right=True, jitter=True, drift=True)
-    else:
-        # Burst curto ocasional (double + 1 confirmacao extra)
-        _human_click(ic, double=True, right=True, jitter=True, drift=False)
-        time.sleep(random.uniform(0.08, 0.18))
-        _human_click(ic, double=False, right=True, jitter=True, drift=True)
+    else:  # burst de 3-4 cliques
+        n_clicks = random.choice((3, 4))
+        for idx in range(n_clicks):
+            _human_click(ic, double=False, right=True, jitter=True,
+                         drift=(idx > 0 and random.random() < 0.65))
+            if idx < n_clicks - 1:
+                time.sleep(random.uniform(0.06, 0.16))
 
 
 def _hp_emergencia() -> bool:
@@ -2318,11 +2357,25 @@ _hud: HUD | None = None
 def _next_idle_delay(base: float, mood: str) -> float:
     """Sorteia o intervalo ate o proximo double-click de manutencao.
 
-    Em modo rapido (base <= 2s): variacao assimetrica curta (0.8..2.2s).
-    Em modo normal: sorteia na janela de 5s a 15s (5,6,7,8,9,10,11,12,13,14,15)
-    com pesos que mudam conforme o `mood` da sessao + jitter continuo de
-    sub-segundo, evitando histograma gaussiano estacionario.
+    - base <= 0 ("humanizado"): bem aleatorio e demorado (~20s, 30s, 40-50s,
+      ate o maximo de 60s), variando conforme o `mood` da sessao.
+    - base <= 2s: variacao assimetrica curta (0.8..2.35s).
+    - base > 2s: janela de 5..15s com pesos por `mood` + jitter continuo.
     """
+    if base <= 0.0:
+        buckets = (19, 22, 25, 28, 30, 32, 35, 39, 44, 49, 54, 58)
+        if mood == "fast":
+            weights = (4, 5, 5, 5, 4, 3, 2, 1, 1, 1, 1, 1)
+        elif mood == "mid":
+            weights = (2, 3, 4, 5, 6, 5, 4, 3, 2, 2, 1, 1)
+        elif mood == "slow":
+            weights = (1, 1, 2, 2, 3, 4, 4, 5, 5, 4, 3, 2)
+        else:  # "wide"
+            weights = (2, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2)
+        anchor = random.choices(buckets, weights=weights, k=1)[0]
+        frac = random.uniform(-1.5, 2.0)
+        return max(18.0, min(60.0, anchor + frac))
+
     if base <= 2.0:
         return max(0.75, min(2.35, random.lognormvariate(0.15, 0.28)))
 
@@ -2345,9 +2398,8 @@ def _next_idle_delay(base: float, mood: str) -> float:
 
 
 def _idle_tick() -> None:
-    # Double-click de manutencao (mantem o boneco batendo no auto do jogo).
-    # Apos cada disparo, sorteia um novo intervalo na janela de 5..15s com
-    # drift de ritmo ao longo da sessao e publica `state.next_idle_at` pra HUD.
+    # Double-click de manutencao (ou apenas movimento de mouse a cada 10-30s
+    # quando `autoclick_enabled` estiver desmarcado na HUD).
     last_fatigue_time = time.time()
     fatigue_interval  = random.uniform(480, 1500)
     moods = ("fast", "mid", "slow", "wide")
@@ -2366,8 +2418,12 @@ def _idle_tick() -> None:
             time.sleep(0.05)
             continue
 
-        base = float(getattr(_settings, "autoclick_secs", 10))
-        wait = _next_idle_delay(base, mood)
+        ac_on = bool(getattr(_settings, "autoclick_enabled", True))
+        if ac_on:
+            base = float(getattr(_settings, "autoclick_secs", 10))
+            wait = _next_idle_delay(base, mood)
+        else:
+            wait = random.uniform(10.0, 30.0)
         mood_left -= 1
         if mood_left <= 0:
             mood = random.choice(moods)
@@ -2404,7 +2460,10 @@ def _idle_tick() -> None:
             continue
 
         if _ic and _can_tick():
-            _confirma_principal(_ic)
+            if bool(getattr(_settings, "autoclick_enabled", True)):
+                _confirma_principal(_ic)
+            else:
+                _move_before_combat_click(_ic)
 
 
 def _run_sync() -> None:
@@ -2413,28 +2472,29 @@ def _run_sync() -> None:
         _log("[SYNC] driver unavailable")
         return
 
-    # Repot em andamento (inventario aberto / SHIFT segurado): espera terminar
-    # antes de tomar a serial. Teto de 20s pra nunca travar o rebuff.
     # Espera repot OU recast individual do monitor terminar antes de tomar a
-    # serial — dois casts simultaneos se atrapalhariam. Teto pra nunca travar.
+    # serial. Tambem aguarda HP estabilizar ANTES de travar state.syncing,
+    # para nao parar o autoclick por 20s esperando vida.
     _wait_deadline = time.monotonic() + 20.0
     while ((state.repotting or state.syncing) and not state.stop
            and time.monotonic() < _wait_deadline):
         time.sleep(0.1)
 
+    if _hp_emergencia():
+        if not _esperar_hp():
+            _log("[SYNC] adiado — vida nao estabilizou antes de iniciar")
+            return
+
     state.syncing = True
     _log("[SYNC] start")
-    # Cursor vai pro meio da HUD durante TODO o ciclo. No PT EU e obrigatorio
-    # (o right-click que confirma a skill viraria ataque sobre um monstro); no
-    # Wartale, que agora confirma so por teclado, e o cursor fora do caminho.
     _mouse_orig = _park_mouse()
     _passo_atual = ['']      # qual key esta na janela de cast agora
 
     def _cast_window(secs: float) -> None:
         """Consome `secs` segundos confirmando o cast martelando a tecla do
-        proprio passo. Aborta na hora se a vida cair."""
+        proprio passo. Comecou o rebuff = completa o ciclo inteiro."""
         tecla = _passo_atual[0]
-        n = _spam_key(_ic, tecla, secs, abortar=_hp_emergencia)
+        n = _spam_key(_ic, tecla, secs)
         _log(f"[SYNC] cast window {secs:.2f}s — {n} teclas {tecla}")
 
     try:
@@ -2446,22 +2506,15 @@ def _run_sync() -> None:
             passos.append((_k, lambda: random.uniform(1.0, 1.3)))
         passos.append(('f1', lambda: random.uniform(0.45, 0.80)))
 
-        i = 0
-        while i < len(passos) and not state.stop:
-            if _hp_emergencia():
-                if not _esperar_hp():
-                    _log(f"[SYNC] abortado no passo {i+1}/{len(passos)} — vida nao estabilizou")
-                    break
-                _log(f"[SYNC] retomando do passo {i+1}/{len(passos)}")
-
-            key, janela = passos[i]
+        for key, janela in passos:
+            if state.stop:
+                break
             _passo_atual[0] = key
             if key == 'f1':
                 time.sleep(random.uniform(1.0, 1.3))
             _ic.send_key(key, hold_sec=random.uniform(0.08, 0.15))
             time.sleep(random.uniform(0.08, 0.15))
             _cast_window(janela())
-            i += 1
 
     finally:
         # Solta o 'A' antes de qualquer outra coisa: se o ciclo abortou no meio
@@ -3435,38 +3488,52 @@ def _habit_bag_peek() -> None:
     _log("[HABIT] bag peek (V)")
 
 
-def _habit_cam_nudge() -> None:
-    """Cacoete 3: micro-ajuste de camera nas setas (se cam_rotate estiver off)."""
+_cam_pending_return: tuple[str, float] | None = None
+
+
+def _habit_cam_nudge() -> float | None:
+    """Cacoete 3: move a camera para um lado (se cam_rotate estiver off) e,
+    apos alguns minutos, volta ao estado inicial.
+
+    Retorna o cooldown sugerido (em segundos) ate a proxima chamada.
+    """
+    global _cam_pending_return
     if _ic is None or getattr(_settings, "cam_rotate", False):
-        return
-    side = random.choice(('left', 'right'))
+        _cam_pending_return = None
+        return None
+
+    if _cam_pending_return is not None:
+        side, dur = _cam_pending_return
+        returning = True
+    else:
+        side = random.choice(('left', 'right'))
+        dur = random.uniform(0.15, 0.45)
+        returning = False
+
     held = False
-    ok = False
+    t0 = time.monotonic()
     try:
         _ic.key_down(side)
         held = True
-        ok = _habit_wait(random.uniform(0.15, 0.45))
+        _habit_wait(dur)
     finally:
+        elapsed = time.monotonic() - t0
         if held:
             try:
                 _ic.key_up(side)
             except Exception:
                 pass
-    if ok and random.random() < 0.30 and _can_tick() and not state.hp_critical:
-        opp = 'right' if side == 'left' else 'left'
-        time.sleep(random.uniform(0.10, 0.25))
-        held = False
-        try:
-            _ic.key_down(opp)
-            held = True
-            _habit_wait(random.uniform(0.08, 0.20))
-        finally:
-            if held:
-                try:
-                    _ic.key_up(opp)
-                except Exception:
-                    pass
-    _log(f"[HABIT] cam nudge ({side})")
+
+    if returning:
+        _cam_pending_return = None
+        _log(f"[HABIT] cam return ({side}, {elapsed:.2f}s)")
+        return None
+
+    opp = 'right' if side == 'left' else 'left'
+    _cam_pending_return = (opp, max(0.10, elapsed))
+    wait_ret = random.uniform(120.0, 300.0)   # 2 a 5 minutos para voltar
+    _log(f"[HABIT] cam nudge ({side}, {elapsed:.2f}s) — retorno em {wait_ret:.0f}s")
+    return wait_ret
 
 
 def _habit_mouse_wander() -> None:
@@ -3525,11 +3592,13 @@ def _habit_loop() -> None:
             continue
         pick = random.choice(due)
         lo, hi = ranges[pick]
-        next_at[pick] = now + random.uniform(lo, hi)
         try:
-            funcs[pick]()
+            custom_wait = funcs[pick]()
         except Exception as e:
+            custom_wait = None
             _log(f"[ERR] habit {pick}: {type(e).__name__}: {e}")
+        next_at[pick] = now + (custom_wait if custom_wait is not None
+                               else random.uniform(lo, hi))
 
 
 def _watchdog_loop() -> None:

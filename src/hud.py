@@ -400,16 +400,29 @@ class HUD:
 
         # Autoclick (double-click de manutencao) — ACIMA do rebuff
         tk.Frame(frame, bg="#2a2a2a", height=1).pack(fill="x", pady=(8, 6))
+        v_ac_on = tk.BooleanVar(
+            value=bool(getattr(self._working, "autoclick_enabled", True)))
+        tk.Checkbutton(
+            frame, text="usar autoclick (desmarque pra so mover o mouse)",
+            variable=v_ac_on, bg=_BG, fg=_FG, selectcolor=_PANEL,
+            activebackground=_BG, activeforeground=_FG,
+            font=("Segoe UI", 9), command=self._mark_dirty,
+        ).pack(anchor="w", pady=(0, 4))
+        self._tk_vars["autoclick_enabled"] = v_ac_on
+
         tk.Label(frame, text="Double-click (autoclick) a cada:", bg=_BG, fg=_FG,
                  font=("Segoe UI", 9)).pack(anchor="w")
         ac_row = tk.Frame(frame, bg=_BG)
         ac_row.pack(fill="x", pady=(2, 0))
-        v_ac = tk.StringVar(value=str(int(getattr(self._working, "autoclick_secs", 10))))
-        cmb_ac = ttk.Combobox(ac_row, textvariable=v_ac,
-                              values=["1", "3", "7", "10", "12", "15"],
-                              state="readonly", width=6)
+        _ac_cur = int(getattr(self._working, "autoclick_secs", 10))
+        v_ac = tk.StringVar(
+            value="humanizado" if _ac_cur == 0 else str(_ac_cur))
+        cmb_ac = ttk.Combobox(
+            ac_row, textvariable=v_ac,
+            values=["1", "3", "7", "10", "12", "15", "humanizado"],
+            state="readonly", width=11)
         cmb_ac.pack(side="left")
-        tk.Label(ac_row, text="s  (+ jitter gauss anti-fingerprint)", bg=_BG, fg=_MUTED,
+        tk.Label(ac_row, text="s  (humanizado: ~20-60s)", bg=_BG, fg=_MUTED,
                  font=("Segoe UI", 8)).pack(side="left", padx=(6, 0))
         cmb_ac.bind("<<ComboboxSelected>>", lambda e: self._mark_dirty())
         self._tk_vars["autoclick_secs"] = v_ac
@@ -804,7 +817,9 @@ class HUD:
             if val is None:
                 continue
             if isinstance(var, tk.StringVar):
-                if isinstance(val, float):
+                if field == "autoclick_secs":
+                    var.set("humanizado" if int(val) == 0 else str(int(val)))
+                elif isinstance(val, float):
                     var.set(f"{val:.1f}")
                 else:
                     var.set(str(val))
@@ -846,10 +861,13 @@ class HUD:
             if isinstance(cur, bool):
                 setattr(self._working, field, bool(raw))
             elif isinstance(cur, int):
-                try:
-                    setattr(self._working, field, int(raw))
-                except (ValueError, TypeError):
-                    pass
+                if field == "autoclick_secs" and str(raw).strip().lower() == "humanizado":
+                    setattr(self._working, field, 0)
+                else:
+                    try:
+                        setattr(self._working, field, int(raw))
+                    except (ValueError, TypeError):
+                        pass
             elif isinstance(cur, float):
                 try:
                     setattr(self._working, field, float(raw))
@@ -987,11 +1005,13 @@ class HUD:
                     eta = self._get_idle()
                 except Exception:
                     eta = None
+            ac_on = bool(getattr(self._runtime, "autoclick_enabled", True))
+            lbl_pfx = "Prox. double click" if ac_on else "Prox. mov. mouse"
             if eta is None:
-                txt = "Prox. double click: --"
+                txt = f"{lbl_pfx}: --"
             else:
                 s = max(0, int(eta + 0.5))
-                txt = f"Prox. double click: {s}s"
+                txt = f"{lbl_pfx}: {s}s"
         if txt == self._idle_txt:
             return
         self._idle_txt = txt
