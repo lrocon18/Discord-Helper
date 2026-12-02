@@ -2991,7 +2991,11 @@ def _probe_loop() -> None:
     global _g_hud_center
     try:
         last_pot          = {'1': 0.0, '2': 0.0, '3': 0.0}  # debounce por slot
-        pot_jit           = {k: random.randint(-10, 10) for k in ('1', '2', '3')}
+        pot_jit           = {
+            '1': random.randint(-5, 5),
+            '2': random.randint(-10, 10),
+            '3': random.randint(-10, 10),
+        }
         pot_streak        = {'1': 0, '2': 0, '3': 0}
         pot_lock_until    = {'1': 0.0, '2': 0.0, '3': 0.0}
         prev_hp_pct       = -1
@@ -3267,8 +3271,9 @@ def _probe_loop() -> None:
                         pot_lock_until[key] = time.monotonic() + 5.0
                         pot_streak[key] = 0
                         _log(f"[POT] {label} pausa 5s (2x seguidas)")
-                    # Sorteia novo limiar movel (+-10%) para o proximo ciclo
-                    pot_jit[key] = random.randint(-10, 10)
+                    # Sorteia novo limiar movel (+-5% no HP, +-10% em SP/MP)
+                    lim = 5 if key == '1' else 10
+                    pot_jit[key] = random.randint(-lim, lim)
                     critical = pct <= max(1, thr // 2)
                     tag = "CRIT" if critical else "FIRED"
                     _log(f"[POT] {label} {tag} pct={pct}% thr={thr}% next_jit={pot_jit[key]:+d}% react={react*1000:.0f}ms")
@@ -3768,6 +3773,33 @@ def _habit_long_pause() -> None:
             state.user_mouse_until = min(state.user_mouse_until, time.monotonic())
 
 
+def _habit_alt_tab() -> None:
+    """Cacoete 7: ALT+TAB rapido (~1s fora) e ALT+TAB de volta pro foco do jogo."""
+    if _ic is None:
+        return
+    if state.hp_pct >= 0 and state.hp_pct < 80:
+        return
+    _cam_release()
+    time.sleep(0.05)
+    _ic.send_combo(
+        'alt', 'tab',
+        hold_sec=random.uniform(0.04, 0.08),
+        pre_sec=random.uniform(0.04, 0.09),
+        post_sec=random.uniform(0.04, 0.09),
+    )
+    time.sleep(random.uniform(0.85, 1.25))
+    if state.stop or not state.active:
+        return
+    _ic.send_combo(
+        'alt', 'tab',
+        hold_sec=random.uniform(0.04, 0.08),
+        pre_sec=random.uniform(0.04, 0.09),
+        post_sec=random.uniform(0.04, 0.09),
+    )
+    time.sleep(0.20)
+    _log(f"[HABIT] alt+tab quick (focused={_target_window_focused()})")
+
+
 def _habit_loop() -> None:
     """Executa cacoetes humanos espacados e independentes enquanto o bot esta
     ativo e ocioso (nunca compete com pot, rebuff ou repot)."""
@@ -3778,6 +3810,7 @@ def _habit_loop() -> None:
         ("wander",       60.0,  180.0, _habit_mouse_wander),
         ("distract",     90.0,  300.0, _habit_distraction),
         ("long_pause", 2100.0, 4500.0, _habit_long_pause),
+        ("alt_tab",     600.0, 1500.0, _habit_alt_tab),
     )
     now = time.monotonic()
     next_at = {
