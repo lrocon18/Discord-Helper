@@ -1078,6 +1078,7 @@ _drift_x = 0
 _drift_y = 0
 
 # Estado do movimento pre-clique do _confirma_principal (ancora + historico)
+_combat_origin: tuple[int, int] | None = None
 _combat_anchor: tuple[int, int] | None = None
 _combat_last_pos: tuple[int, int] | None = None
 _combat_clicks_left: int = 0
@@ -1166,9 +1167,10 @@ def _ensure_outside_safe_zone(ic) -> bool:
 def _move_before_combat_click(ic) -> None:
     """Verifica a posicao atual do mouse, realiza movimentos irregulares
     (incluindo trajetos longos pela tela em ~32% dos ciclos) e evita clicar
-    dentro da Safe Zone, retornando a ancora inicial apos alguns ciclos.
+    dentro da Safe Zone, retornando com mutacao de +-2..6px (nunca no mesmo
+    pixel exato) apos alguns ciclos.
     """
-    global _combat_anchor, _combat_last_pos, _combat_clicks_left, _combat_history
+    global _combat_origin, _combat_anchor, _combat_last_pos, _combat_clicks_left, _combat_history
     if ic is None:
         return
     cur = _cursor_pos()
@@ -1178,17 +1180,29 @@ def _move_before_combat_click(ic) -> None:
 
     with _drift_lock:
         # Primeira vez ou usuario moveu o mouse manualmente (>90px fora de trajeto): nova ancora
-        if (_combat_anchor is None or _combat_last_pos is None
+        if (_combat_origin is None or _combat_anchor is None or _combat_last_pos is None
                 or max(abs(cur[0] - _combat_last_pos[0]),
                        abs(cur[1] - _combat_last_pos[1])) > 90):
+            _combat_origin = cur
             _combat_anchor = cur
             _combat_last_pos = cur
             _combat_clicks_left = random.randint(3, 7)
             _combat_history.clear()
 
-        # Fim do ciclo: retorna suavemente a posicao inicial e sorteia novo ciclo
+        # Fim do ciclo: retorna perto da ancora inicial com mutacao (+-2..6px),
+        # nunca caindo exatamente no mesmo pixel inicial, mantendo dentro de +-15px de _combat_origin
         if _combat_clicks_left <= 0:
+            bx, by = _combat_origin
             ax, ay = _combat_anchor
+            for _ in range(10):
+                jx = random.choice((-1, 1)) * random.randint(2, 6)
+                jy = random.choice((-1, 1)) * random.randint(2, 5)
+                nx = max(bx - 15, min(bx + 15, ax + jx))
+                ny = max(by - 15, min(by + 15, ay + jy))
+                if (nx, ny) != (ax, ay) and not _in_safe_zone(nx, ny, dims):
+                    ax, ay = nx, ny
+                    break
+            _combat_anchor = (ax, ay)
             _move_cursor_to(ic, ax, ay)
             _sleep_human(0.04, 0.12)
             cur = _cursor_pos() or (ax, ay)
@@ -2000,10 +2014,12 @@ def _park_mouse():
 
 
 def _unpark_mouse(orig) -> None:
-    """Devolve o cursor pra onde estava antes do rebuff."""
+    """Devolve o cursor pra perto de onde estava antes do rebuff (+-2..5px)."""
     if orig is None or _ic is None:
         return
-    _move_cursor_to(_ic, orig[0], orig[1])
+    jx = random.choice((-1, 1)) * random.randint(2, 5)
+    jy = random.choice((-1, 1)) * random.randint(2, 4)
+    _move_cursor_to(_ic, orig[0] + jx, orig[1] + jy)
 
 
 def _war_scan_bars(hdc_src, w: int, h: int, ox: int, oy: int) -> tuple:
@@ -2975,7 +2991,9 @@ def _probe_loop() -> None:
     global _g_hud_center
     try:
         last_pot          = {'1': 0.0, '2': 0.0, '3': 0.0}  # debounce por slot
-        pot_jit           = {k: random.randint(-15, 15) for k in ('1', '2', '3')}
+        pot_jit           = {k: random.randint(-10, 10) for k in ('1', '2', '3')}
+        pot_streak        = {'1': 0, '2': 0, '3': 0}
+        pot_lock_until    = {'1': 0.0, '2': 0.0, '3': 0.0}
         prev_hp_pct       = -1
         empty_since       = [0.0, 0.0, 0.0]  # monotonic em que o slot ficou vazio
         last_repot        = [0.0, 0.0, 0.0]
@@ -3210,11 +3228,14 @@ def _probe_loop() -> None:
                          last_pot_d, label: str, big_drop: bool = False):
                 if _empty(_slot_empty_tmpl[slot_idx], slot_c):
                     return
+                now_p = time.monotonic()
+                if now_p < pot_lock_until[key]:
+                    return
                 sev_cd = 0.0 if thr <= 0 else max(0.0, min(1.0, (thr - pct) / float(thr)))
                 cd_mean = _POT_CD_MEAN - sev_cd * (_POT_CD_MEAN - _POT_CD_LO)
                 cd = max(_POT_CD_LO * (1.0 - 0.4 * sev_cd),
                          min(_POT_CD_HI, random.gauss(cd_mean, _POT_CD_STD)))
-                if time.monotonic() - last_pot_d[key] < cd:
+                if now_p - last_pot_d[key] < cd:
                     return
                 if not (_ic and _can_probe()):
                     return
@@ -3232,6 +3253,7 @@ def _probe_loop() -> None:
                     time.sleep(react)
                     _ic.send_key(key, hold_sec=random.uniform(0.022, 0.052))
                     last_pot_d[key] = time.monotonic()
+                    pot_streak[key] += 1
                     if key == '1':
                         state.last_hp_pot = last_pot_d[key]
                         # Susto humano em queda brusca (>=15%): ocasional double-pot
@@ -3240,8 +3262,13 @@ def _probe_loop() -> None:
                             _ic.send_key('1', hold_sec=random.uniform(0.022, 0.048))
                             last_pot_d['1'] = time.monotonic()
                             state.last_hp_pot = last_pot_d['1']
-                    # Sorteia novo limiar movel (+-15%) para o proximo ciclo
-                    pot_jit[key] = random.randint(-15, 15)
+                            pot_streak['1'] += 1
+                    if pot_streak[key] >= 2:
+                        pot_lock_until[key] = time.monotonic() + 5.0
+                        pot_streak[key] = 0
+                        _log(f"[POT] {label} pausa 5s (2x seguidas)")
+                    # Sorteia novo limiar movel (+-10%) para o proximo ciclo
+                    pot_jit[key] = random.randint(-10, 10)
                     critical = pct <= max(1, thr // 2)
                     tag = "CRIT" if critical else "FIRED"
                     _log(f"[POT] {label} {tag} pct={pct}% thr={thr}% next_jit={pot_jit[key]:+d}% react={react*1000:.0f}ms")
@@ -3312,10 +3339,18 @@ def _probe_loop() -> None:
             if hp_low:
                 _try_pot('1', hp_pct, thr_hp, 0, s1_c, last_pot, 'hp',
                          big_drop=hp_big_drop)
+            elif hp_pct >= thr_hp:
+                pot_streak['1'] = 0
+
             if _low(sp_pct, thr_sp):
                 _try_pot('2', sp_pct, thr_sp, 1, s2_c, last_pot, 'sp')
+            elif sp_pct >= thr_sp:
+                pot_streak['2'] = 0
+
             if _low(mp_pct, thr_mp):
                 _try_pot('3', mp_pct, thr_mp, 2, s3_c, last_pot, 'mp')
+            elif mp_pct >= thr_mp:
+                pot_streak['3'] = 0
 
             # (scan de Soul movido pra _soul_loop, thread separada — antes ele
             #  bloqueava o pot por segundos a cada poll de 1s)
@@ -3692,7 +3727,9 @@ def _habit_mouse_wander() -> None:
                     total_ms=random.uniform(90.0, 210.0))
         _habit_wait(random.uniform(0.25, 0.8))
     if not state.stop and state.active:
-        _move_cursor_to(_ic, orig[0], orig[1])
+        jx = random.choice((-1, 1)) * random.randint(2, 7)
+        jy = random.choice((-1, 1)) * random.randint(2, 6)
+        _move_cursor_to(_ic, orig[0] + jx, orig[1] + jy)
     _log("[HABIT] mouse wander (long)")
 
 
