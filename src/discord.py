@@ -1085,22 +1085,29 @@ _combat_clicks_left: int = 0
 _combat_history: list[tuple[int, int]] = []
 
 
-def _micro_drift(ic, max_radius: int = 5, prob: float = 0.78) -> None:
-    """Pequeno passeio aleatorio limitado em torno da ancora de combate."""
+def _micro_drift(ic, max_radius: int = 8, prob: float = 1.0) -> None:
+    """Movimento inconsistente (pouco ou medio, nunca 0px) antes do clique."""
     global _drift_x, _drift_y
     if ic is None or random.random() > prob:
         return
     with _drift_lock:
-        dx = random.choice((-2, -1, 0, 1, 2))
-        dy = random.choice((-2, -1, 0, 1, 2))
+        if random.random() < 0.65:
+            step_x = random.randint(1, 3)
+            step_y = random.randint(0, 2)
+        else:
+            step_x = random.randint(3, 7)
+            step_y = random.randint(1, 5)
+        dx = random.choice((-1, 1)) * step_x
+        dy = random.choice((-1, 1)) * step_y if step_y else 0
         if abs(_drift_x + dx) > max_radius:
-            dx = -1 if _drift_x > 0 else 1
+            dx = -random.randint(1, 3) if _drift_x > 0 else random.randint(1, 3)
         if abs(_drift_y + dy) > max_radius:
-            dy = -1 if _drift_y > 0 else 1
-        if dx or dy:
-            ic.move_relative(dx, dy)
-            _drift_x += dx
-            _drift_y += dy
+            dy = -random.randint(1, 3) if _drift_y > 0 else random.randint(1, 3)
+        if dx == 0 and dy == 0:
+            dx = random.choice((-1, 1)) * random.randint(1, 3)
+        ic.move_relative(dx, dy)
+        _drift_x += dx
+        _drift_y += dy
 
 
 def _viewport_dims() -> tuple[int, int, int, int] | None:
@@ -1186,19 +1193,19 @@ def _move_before_combat_click(ic) -> None:
             _combat_origin = cur
             _combat_anchor = cur
             _combat_last_pos = cur
-            _combat_clicks_left = random.randint(3, 7)
+            _combat_clicks_left = random.randint(10, 20)
             _combat_history.clear()
 
-        # Fim do ciclo: retorna perto da ancora inicial com mutacao (+-2..6px),
-        # nunca caindo exatamente no mesmo pixel inicial, mantendo dentro de +-15px de _combat_origin
+        # Fim do ciclo (10-20 movimentos): retorna perto da ancora com mutacao (+-4..10px),
+        # nunca caindo no mesmo pixel exato, dentro de +-25px de _combat_origin
         if _combat_clicks_left <= 0:
             bx, by = _combat_origin
             ax, ay = _combat_anchor
-            for _ in range(10):
-                jx = random.choice((-1, 1)) * random.randint(2, 6)
-                jy = random.choice((-1, 1)) * random.randint(2, 5)
-                nx = max(bx - 15, min(bx + 15, ax + jx))
-                ny = max(by - 15, min(by + 15, ay + jy))
+            for _ in range(12):
+                jx = random.choice((-1, 1)) * random.randint(4, 10)
+                jy = random.choice((-1, 1)) * random.randint(3, 8)
+                nx = max(bx - 25, min(bx + 25, ax + jx))
+                ny = max(by - 25, min(by + 25, ay + jy))
                 if (nx, ny) != (ax, ay) and not _in_safe_zone(nx, ny, dims):
                     ax, ay = nx, ny
                     break
@@ -1206,7 +1213,7 @@ def _move_before_combat_click(ic) -> None:
             _move_cursor_to(ic, ax, ay)
             _sleep_human(0.04, 0.12)
             cur = _cursor_pos() or (ax, ay)
-            _combat_clicks_left = random.randint(3, 7)
+            _combat_clicks_left = random.randint(10, 20)
 
         ax, ay = _combat_anchor
 
@@ -1232,17 +1239,26 @@ def _move_before_combat_click(ic) -> None:
         cur_ox = cur[0] - ax
         cur_oy = cur[1] - ay
 
-        # Sorteia offset novo (variando bastante e fora da Safe Zone)
+        # Sorteia offset novo com distancia inconstante (pouco, medio ou muito)
+        # sempre fora da Safe Zone.
         best = None
         best_score = -1.0
         for _ in range(28):
             side = random.choice((-1, 1))
-            ox_off = side * random.randint(8, 42)
-            oy_off = random.randint(-20, 20)
+            r_band = random.random()
+            if r_band < 0.35:
+                ox_off = side * random.randint(3, 14)
+                oy_off = random.randint(-8, 8)
+            elif r_band < 0.75:
+                ox_off = side * random.randint(15, 48)
+                oy_off = random.randint(-22, 22)
+            else:
+                ox_off = side * random.randint(50, 115)
+                oy_off = random.randint(-45, 45)
             if _in_safe_zone(ax + ox_off, ay + oy_off, dims):
                 continue
             d_cur = ((ox_off - cur_ox) ** 2 + (oy_off - cur_oy) ** 2) ** 0.5
-            if d_cur < 6.0:
+            if d_cur < 3.0:
                 continue
             if _combat_history:
                 d_hist = min(
@@ -1259,8 +1275,8 @@ def _move_before_combat_click(ic) -> None:
                 best = (ox_off, oy_off)
 
         if best is None:
-            best = (random.choice((-1, 1)) * random.randint(10, 34),
-                    random.randint(-14, 14))
+            best = (random.choice((-1, 1)) * random.randint(8, 36),
+                    random.randint(-16, 16))
 
         _combat_history.append(best)
         if len(_combat_history) > 24:
@@ -1270,11 +1286,12 @@ def _move_before_combat_click(ic) -> None:
         ty = ay + best[1]
         dx = tx - cur[0]
         dy = ty - cur[1]
-        if dx or dy:
-            _human_move(ic, dx, dy,
-                        steps=random.randint(7, 14),
-                        total_ms=random.uniform(65.0, 175.0))
-            _sleep_human(0.025, 0.085)
+        if dx == 0 and dy == 0:
+            dx = random.choice((-1, 1)) * random.randint(3, 9)
+        _human_move(ic, dx, dy,
+                    steps=random.randint(6, 15),
+                    total_ms=random.uniform(55.0, 195.0))
+        _sleep_human(0.025, 0.085)
 
         _combat_last_pos = _cursor_pos() or (tx, ty)
         _combat_clicks_left -= 1
@@ -1367,20 +1384,34 @@ def _confirma_principal(ic) -> None:
     if not _ensure_outside_safe_zone(ic):
         return
 
-    # Pesos base favorecendo double e SHIFT + 1 click
-    styles = ("double", "shift", "split2", "burst")
-    if _last_click_style == "burst":
-        weights = (45, 38, 17, 0)
-    elif _last_click_style == "shift":
-        # Ainda permite repetir ocasionalmente, mas reduz peso logo apos uso
-        weights = (48, 18, 18, 16)
+    # Pesos base: no modo "humanizado" (autoclick_secs == 0), mescla tambem
+    # ciclos de APENAS mover o mouse sem dar nenhum clique ("noclick").
+    is_hum = int(getattr(_settings, "autoclick_secs", 10)) == 0
+    if is_hum:
+        styles = ("noclick", "double", "shift", "split2", "burst")
+        if _last_click_style == "burst":
+            weights = (28, 28, 30, 14, 0)
+        elif _last_click_style == "noclick":
+            weights = (14, 30, 30, 14, 12)
+        elif _last_click_style == "shift":
+            weights = (28, 34, 14, 13, 11)
+        else:
+            weights = (26, 26, 26, 12, 10)
     else:
-        weights = (38, 35, 13, 14)
+        styles = ("double", "shift", "split2", "burst")
+        if _last_click_style == "burst":
+            weights = (45, 38, 17, 0)
+        elif _last_click_style == "shift":
+            weights = (48, 18, 18, 16)
+        else:
+            weights = (38, 35, 13, 14)
 
     style = random.choices(styles, weights=weights, k=1)[0]
     _last_click_style = style
 
-    if style == "double":
+    if style == "noclick":
+        return
+    elif style == "double":
         _human_click(ic, double=True, right=True, jitter=True, drift=False)
     elif style == "shift":
         _shift_right_click(ic)
@@ -1448,8 +1479,7 @@ def _spam_right_click(ic, duration: float, abortar=None) -> int:
         if abortar is not None and abortar():
             break
         t0 = time.monotonic()
-        if random.random() < 0.55:
-            _micro_drift(ic, max_radius=4, prob=1.0)
+        _micro_drift(ic, max_radius=8, prob=1.0)
         ic.send_mouse_click(right=True)
         n += 1
         hz = random.uniform(burst_lo, burst_hi)
@@ -2468,27 +2498,39 @@ _ic: ArduinoHID | None = None
 _hud: HUD | None = None
 
 
+_last_idle_band = -1
+
+
 def _next_idle_delay(base: float, mood: str) -> float:
     """Sorteia o intervalo ate o proximo double-click de manutencao.
 
-    - base <= 0 ("humanizado"): bem aleatorio e demorado (~20s, 30s, 40-50s,
-      ate o maximo de 60s), variando conforme o `mood` da sessao.
-    - base <= 2s: variacao assimetrica curta (0.8..2.35s).
+    - base <= 0 ("humanizado"): intervalo INCONSISTENTE em 20 faixas entre
+      8s e 120s (2 min), sem repetir a mesma faixa em sequencia.
+    - base <= 2s: variacao assimetrica curta (0.75..2.35s).
     - base > 2s: janela de 5..15s com pesos por `mood` + jitter continuo.
     """
+    global _last_idle_band
     if base <= 0.0:
-        buckets = (19, 22, 25, 28, 30, 32, 35, 39, 44, 49, 54, 58)
+        regimes = (
+            (8.0,  11.0),  (11.0, 14.5), (14.5, 18.0), (18.0, 22.0),  (22.0, 26.5),
+            (26.5, 31.0),  (31.0, 36.0), (36.0, 41.0), (41.0, 46.5),  (46.5, 52.0),
+            (52.0, 58.0),  (58.0, 64.0), (64.0, 70.0), (70.0, 76.5),  (76.5, 83.0),
+            (83.0, 90.0),  (90.0, 97.0), (97.0, 104.0), (104.0, 112.0), (112.0, 120.0),
+        )
         if mood == "fast":
-            weights = (4, 5, 5, 5, 4, 3, 2, 1, 1, 1, 1, 1)
+            rw = [8, 8, 7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1]
         elif mood == "mid":
-            weights = (2, 3, 4, 5, 6, 5, 4, 3, 2, 2, 1, 1)
+            rw = [2, 3, 4, 5, 6, 7, 7, 8, 7, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1]
         elif mood == "slow":
-            weights = (1, 1, 2, 2, 3, 4, 4, 5, 5, 4, 3, 2)
+            rw = [1, 1, 2, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 7, 6, 5]
         else:  # "wide"
-            weights = (2, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2)
-        anchor = random.choices(buckets, weights=weights, k=1)[0]
-        frac = random.uniform(-1.5, 2.0)
-        return max(18.0, min(60.0, anchor + frac))
+            rw = [4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4]
+        if 0 <= _last_idle_band < len(rw):
+            rw[_last_idle_band] = 0
+        idx = random.choices(range(len(regimes)), weights=rw, k=1)[0]
+        _last_idle_band = idx
+        lo, hi = regimes[idx]
+        return random.uniform(lo, hi)
 
     if base <= 2.0:
         return max(0.75, min(2.35, random.lognormvariate(0.15, 0.28)))

@@ -428,7 +428,7 @@ class HUD:
             values=["1", "3", "7", "10", "12", "15", "humanizado"],
             state="readonly", width=11)
         cmb_ac.pack(side="left")
-        tk.Label(ac_row, text="s  (humanizado: ~20-60s)", bg=_BG, fg=_MUTED,
+        tk.Label(ac_row, text="s  (humanizado: 8s-2min)", bg=_BG, fg=_MUTED,
                  font=("Segoe UI", 8)).pack(side="left", padx=(6, 0))
         cmb_ac.bind("<<ComboboxSelected>>", lambda e: self._mark_dirty())
         self._tk_vars["autoclick_secs"] = v_ac
