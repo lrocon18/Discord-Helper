@@ -3233,7 +3233,7 @@ def _probe_loop() -> None:
                 if _empty(_slot_empty_tmpl[slot_idx], slot_c):
                     return
                 now_p = time.monotonic()
-                if now_p < pot_lock_until[key]:
+                if key != '1' and now_p < pot_lock_until[key]:
                     return
                 sev_cd = 0.0 if thr <= 0 else max(0.0, min(1.0, (thr - pct) / float(thr)))
                 cd_mean = _POT_CD_MEAN - sev_cd * (_POT_CD_MEAN - _POT_CD_LO)
@@ -3257,7 +3257,6 @@ def _probe_loop() -> None:
                     time.sleep(react)
                     _ic.send_key(key, hold_sec=random.uniform(0.022, 0.052))
                     last_pot_d[key] = time.monotonic()
-                    pot_streak[key] += 1
                     if key == '1':
                         state.last_hp_pot = last_pot_d[key]
                         # Susto humano em queda brusca (>=15%): ocasional double-pot
@@ -3266,11 +3265,12 @@ def _probe_loop() -> None:
                             _ic.send_key('1', hold_sec=random.uniform(0.022, 0.048))
                             last_pot_d['1'] = time.monotonic()
                             state.last_hp_pot = last_pot_d['1']
-                            pot_streak['1'] += 1
-                    if pot_streak[key] >= 2:
-                        pot_lock_until[key] = time.monotonic() + 5.0
-                        pot_streak[key] = 0
-                        _log(f"[POT] {label} pausa 5s (2x seguidas)")
+                    else:
+                        pot_streak[key] += 1
+                        if pot_streak[key] >= 2:
+                            pot_lock_until[key] = time.monotonic() + 5.0
+                            pot_streak[key] = 0
+                            _log(f"[POT] {label} pausa 5s (2x seguidas)")
                     # Sorteia novo limiar movel (+-5% no HP, +-10% em SP/MP)
                     lim = 5 if key == '1' else 10
                     pot_jit[key] = random.randint(-lim, lim)
