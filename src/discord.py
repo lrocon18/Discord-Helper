@@ -112,6 +112,12 @@ class Settings:
     # So a geometria muda. A cor continua sendo a do Wartale (_WAR_BARS) nos
     # dois modos — mapear a mao nao torna a barra vermelha do PT EU.
     war_bars_manual: bool = False
+    # SAFE ZONE — retangulo tracejado onde o mouse pode passar mas nunca clicar
+    safe_zone_on: bool = False
+    safe_zone_x1: float = 0.0
+    safe_zone_y1: float = 0.0
+    safe_zone_x2: float = 0.0
+    safe_zone_y2: float = 0.0
 
 
 def _profile_path(name: str) -> str:
@@ -211,15 +217,16 @@ def _is_active() -> bool:
     return state.active
 
 
-def _repot_eta() -> float | None:
-    """Segundos (de bot ativo) ate o proximo repot preventivo, pra HUD.
+def _is_organic_pause() -> bool:
+    """Callback pra HUD indicar quando esta em pausa longa organica."""
+    return state.active and time.monotonic() < state.organic_pause_until
 
-    -1.0  = repot acontecendo agora
-    >= 0  = quanto falta
-    """
+
+def _repot_eta() -> float | None:
+    """Status do repot para HUD (apenas quando reabastecendo slot vazio)."""
     if state.repotting:
         return -1.0
-    return max(0.0, state.next_repot_at - state.run_secs)
+    return None
 
 
 def _rebuff_eta() -> float | None:
@@ -810,6 +817,7 @@ class State:
     syncing: bool  = False
     ready:   bool  = False
     user_mouse_until: float = 0.0
+    organic_pause_until: float = 0.0
     # Quando True: HP/SP/MP esta abaixo do threshold de pot. Threads de combate
     # (idle_tick, aux_loop) cedem espaco pra pot fire ter prioridade na serial.
     hp_critical: bool = False
@@ -1094,10 +1102,71 @@ def _micro_drift(ic, max_radius: int = 5, prob: float = 0.78) -> None:
             _drift_y += dy
 
 
+def _viewport_dims() -> tuple[int, int, int, int] | None:
+    hwnd = _locate_window()
+    return _query_viewport(hwnd) if hwnd else None
+
+
+def _in_safe_zone(x: int, y: int, dims=None) -> bool:
+    """Retorna True se (x, y) estiver dentro da Safe Zone tracejada."""
+    if not getattr(_settings, "safe_zone_on", False):
+        return False
+    if dims is None:
+        dims = _viewport_dims()
+    if dims is None:
+        return False
+    w, h, ox, oy = dims
+    x1 = ox + int(getattr(_settings, "safe_zone_x1", 0.0) * w) - 4
+    y1 = oy + int(getattr(_settings, "safe_zone_y1", 0.0) * h) - 4
+    x2 = ox + int(getattr(_settings, "safe_zone_x2", 0.0) * w) + 4
+    y2 = oy + int(getattr(_settings, "safe_zone_y2", 0.0) * h) + 4
+    return x1 <= x <= x2 and y1 <= y <= y2
+
+
+def _ensure_outside_safe_zone(ic) -> bool:
+    """Garante que o cursor NAO clique dentro da Safe Zone.
+
+    Se estiver dentro, move suavemente para fora (ancora ou borda mais proxima).
+    Retorna False se continuar dentro (aborta o clique com seguranca).
+    """
+    if not getattr(_settings, "safe_zone_on", False):
+        return True
+    dims = _viewport_dims()
+    if dims is None:
+        return True
+    cur = _cursor_pos()
+    if cur is None:
+        return False
+    if not _in_safe_zone(cur[0], cur[1], dims):
+        return True
+
+    if _combat_anchor is not None and not _in_safe_zone(_combat_anchor[0], _combat_anchor[1], dims):
+        _move_cursor_to(ic, _combat_anchor[0], _combat_anchor[1])
+        cur = _cursor_pos()
+        if cur is not None and not _in_safe_zone(cur[0], cur[1], dims):
+            return True
+
+    w, h, ox, oy = dims
+    x1 = ox + int(getattr(_settings, "safe_zone_x1", 0.0) * w) - 12
+    y1 = oy + int(getattr(_settings, "safe_zone_y1", 0.0) * h) - 12
+    x2 = ox + int(getattr(_settings, "safe_zone_x2", 0.0) * w) + 12
+    y2 = oy + int(getattr(_settings, "safe_zone_y2", 0.0) * h) + 12
+    cands = [
+        (max(ox + 10, x1), cur[1]),
+        (min(ox + w - 10, x2), cur[1]),
+        (cur[0], max(oy + 10, y1)),
+        (cur[0], min(oy + h - 10, y2)),
+    ]
+    tx, ty = min(cands, key=lambda p: (p[0] - cur[0]) ** 2 + (p[1] - cur[1]) ** 2)
+    _move_cursor_to(ic, tx, ty)
+    cur = _cursor_pos()
+    return cur is not None and not _in_safe_zone(cur[0], cur[1], dims)
+
+
 def _move_before_combat_click(ic) -> None:
-    """Verifica a posicao atual do mouse, move alguns pixels (esq/dir + Y)
-    com curva Bezier antes de clicar e volta para a posicao inicial apos
-    alguns cliques, evitando repetir locais recentes.
+    """Verifica a posicao atual do mouse, realiza movimentos irregulares
+    (incluindo trajetos longos pela tela em ~32% dos ciclos) e evita clicar
+    dentro da Safe Zone, retornando a ancora inicial apos alguns ciclos.
     """
     global _combat_anchor, _combat_last_pos, _combat_clicks_left, _combat_history
     if ic is None:
@@ -1105,12 +1174,13 @@ def _move_before_combat_click(ic) -> None:
     cur = _cursor_pos()
     if cur is None:
         return
+    dims = _viewport_dims()
 
     with _drift_lock:
-        # Primeira vez ou usuario moveu o mouse manualmente (>55px): nova ancora
+        # Primeira vez ou usuario moveu o mouse manualmente (>90px fora de trajeto): nova ancora
         if (_combat_anchor is None or _combat_last_pos is None
                 or max(abs(cur[0] - _combat_last_pos[0]),
-                       abs(cur[1] - _combat_last_pos[1])) > 55):
+                       abs(cur[1] - _combat_last_pos[1])) > 90):
             _combat_anchor = cur
             _combat_last_pos = cur
             _combat_clicks_left = random.randint(3, 7)
@@ -1120,41 +1190,63 @@ def _move_before_combat_click(ic) -> None:
         if _combat_clicks_left <= 0:
             ax, ay = _combat_anchor
             _move_cursor_to(ic, ax, ay)
-            _sleep_human(0.04, 0.11)
+            _sleep_human(0.04, 0.12)
             cur = _cursor_pos() or (ax, ay)
             _combat_clicks_left = random.randint(3, 7)
 
         ax, ay = _combat_anchor
+
+        # Em ~32% dos ciclos faz um trajeto longo irregular pela tela antes
+        # (pode passar pela Safe Zone, mas nunca clica dentro dela).
+        if dims is not None and random.random() < 0.32:
+            w, h, ox, oy = dims
+            lx = cur[0] + random.choice((-1, 1)) * random.randint(90, 240)
+            ly = cur[1] + random.choice((-1, 1)) * random.randint(50, 150)
+            lx = max(ox + 20, min(ox + w - 20, lx))
+            ly = max(oy + 20, min(oy + h - 20, ly))
+            _human_move(ic, lx - cur[0], ly - cur[1],
+                        steps=random.randint(12, 22),
+                        total_ms=random.uniform(130.0, 290.0))
+            _sleep_human(0.05, 0.16)
+            cur = _cursor_pos() or (lx, ly)
+            # No modo "so mover o mouse" (autoclick off), pode encerrar aqui
+            if not getattr(_settings, "autoclick_enabled", True):
+                _combat_last_pos = cur
+                _combat_clicks_left -= 1
+                return
+
         cur_ox = cur[0] - ax
         cur_oy = cur[1] - ay
 
-        # Sorteia offset novo (sempre com movimento lateral visivel, longe do historico)
+        # Sorteia offset novo (variando bastante e fora da Safe Zone)
         best = None
         best_score = -1.0
-        for _ in range(24):
+        for _ in range(28):
             side = random.choice((-1, 1))
-            ox = side * random.randint(6, 28)
-            oy = random.randint(-12, 12)
-            d_cur = ((ox - cur_ox) ** 2 + (oy - cur_oy) ** 2) ** 0.5
-            if d_cur < 5.0:
+            ox_off = side * random.randint(8, 42)
+            oy_off = random.randint(-20, 20)
+            if _in_safe_zone(ax + ox_off, ay + oy_off, dims):
+                continue
+            d_cur = ((ox_off - cur_ox) ** 2 + (oy_off - cur_oy) ** 2) ** 0.5
+            if d_cur < 6.0:
                 continue
             if _combat_history:
                 d_hist = min(
-                    ((ox - hx) ** 2 + (oy - hy) ** 2) ** 0.5
+                    ((ox_off - hx) ** 2 + (oy_off - hy) ** 2) ** 0.5
                     for hx, hy in _combat_history
                 )
             else:
                 d_hist = 99.0
-            if d_hist >= 6.0:
-                best = (ox, oy)
+            if d_hist >= 8.0:
+                best = (ox_off, oy_off)
                 break
             if d_hist > best_score:
                 best_score = d_hist
-                best = (ox, oy)
+                best = (ox_off, oy_off)
 
         if best is None:
-            best = (random.choice((-1, 1)) * random.randint(8, 24),
-                    random.randint(-10, 10))
+            best = (random.choice((-1, 1)) * random.randint(10, 34),
+                    random.randint(-14, 14))
 
         _combat_history.append(best)
         if len(_combat_history) > 24:
@@ -1166,8 +1258,8 @@ def _move_before_combat_click(ic) -> None:
         dy = ty - cur[1]
         if dx or dy:
             _human_move(ic, dx, dy,
-                        steps=random.randint(6, 12),
-                        total_ms=random.uniform(55.0, 145.0))
+                        steps=random.randint(7, 14),
+                        total_ms=random.uniform(65.0, 175.0))
             _sleep_human(0.025, 0.085)
 
         _combat_last_pos = _cursor_pos() or (tx, ty)
@@ -1186,26 +1278,30 @@ def _human_click(ic, double: bool = False, right: bool = False,
 
 
 def _spam_key(ic, key: str, duration: float, abortar=None) -> int:
-    """Martela uma tecla por `duration` segundos.
+    """Martela uma tecla por `duration` segundos com cadencia humanizada.
 
-    Serve pras skills configuradas como "teclado": em vez de confirmar o cast
-    com right-click, a propria F-key e repetida durante a janela. Mesma
-    cadencia sorteada do spam de mouse, pra nao virar periodo fixo.
+    Sorteia faixa propria de taxa por janela (3.8..7.6 Hz), usa hold
+    beta-distribuido e aplica micro-hesitacoes ocasionais entre teclas.
     """
     if ic is None or duration <= 0:
         return 0
     deadline = time.monotonic() + duration
+    burst_lo = random.uniform(3.8, 5.2)
+    burst_hi = random.uniform(max(burst_lo + 0.8, 6.0), 7.6)
     n = 0
     while time.monotonic() < deadline and not state.stop:
         if abortar is not None and abortar():
             break
         t0 = time.monotonic()
-        ic.send_key(key, hold_sec=random.uniform(0.02, 0.05))
+        hold = 0.024 + (0.082 - 0.024) * random.betavariate(2, 5)
+        ic.send_key(key, hold_sec=hold)
         n += 1
-        hz = random.uniform(_SYNC_SPAM_HZ_LO, _SYNC_SPAM_HZ_HI)
+        hz = random.uniform(burst_lo, burst_hi)
         gap = (1.0 / hz) - (time.monotonic() - t0)
+        if random.random() < 0.16:
+            gap *= random.uniform(1.35, 2.15)
         if gap > 0:
-            time.sleep(max(0.01, random.gauss(gap, gap * 0.20)))
+            time.sleep(max(0.012, random.gauss(gap, gap * 0.28)))
     return n
 
 
@@ -1254,6 +1350,8 @@ def _confirma_principal(ic) -> None:
         return
 
     _move_before_combat_click(ic)
+    if not _ensure_outside_safe_zone(ic):
+        return
 
     # Pesos base favorecendo double e SHIFT + 1 click
     styles = ("double", "shift", "split2", "burst")
@@ -2466,6 +2564,31 @@ def _idle_tick() -> None:
                 _move_before_combat_click(_ic)
 
 
+_last_sync_order: tuple[str, ...] = ()
+
+
+def _next_sync_order() -> list[str]:
+    """Sorteia a ordem das skills de rebuff (normal, invertida ou embaralhada),
+    evitando repetir a mesma sequencia duas vezes seguidas."""
+    global _last_sync_order
+    base = ['f5', 'f6', 'f7', 'f8']
+    for _ in range(12):
+        mode = random.choice(('normal', 'invertida', 'sortida', 'sortida'))
+        if mode == 'normal':
+            cand = list(base)
+        elif mode == 'invertida':
+            cand = list(reversed(base))
+        else:
+            cand = list(base)
+            random.shuffle(cand)
+        if tuple(cand) != _last_sync_order:
+            _last_sync_order = tuple(cand)
+            return cand
+    random.shuffle(base)
+    _last_sync_order = tuple(base)
+    return base
+
+
 def _run_sync() -> None:
     _log("[SYNC] called")
     if not _ic:
@@ -2501,9 +2624,13 @@ def _run_sync() -> None:
         _reb_hold()
         _log(f"[SYNC] tecla {_SYNC_HOLD_KEY.upper()} segurada durante o rebuff")
 
-        passos = [('f5', lambda: max(0.6, random.gauss(_SYNC_PAUSE, 0.15)))]
-        for _k in ('f6', 'f7', 'f8'):
-            passos.append((_k, lambda: random.uniform(1.0, 1.3)))
+        ordem = _next_sync_order()
+        _log(f"[SYNC] ordem: {' -> '.join(k.upper() for k in ordem)}")
+        passos = [
+            (k, (lambda: max(0.6, random.gauss(_SYNC_PAUSE, 0.15)))
+                if k == 'f5' else (lambda: random.uniform(1.0, 1.3)))
+            for k in ordem
+        ]
         passos.append(('f1', lambda: random.uniform(0.45, 0.80)))
 
         for key, janela in passos:
@@ -2848,6 +2975,8 @@ def _probe_loop() -> None:
     global _g_hud_center
     try:
         last_pot          = {'1': 0.0, '2': 0.0, '3': 0.0}  # debounce por slot
+        pot_jit           = {k: random.randint(-15, 15) for k in ('1', '2', '3')}
+        prev_hp_pct       = -1
         empty_since       = [0.0, 0.0, 0.0]  # monotonic em que o slot ficou vazio
         last_repot        = [0.0, 0.0, 0.0]
         repot_tries       = [0, 0, 0]     # tentativas seguidas sem resolver
@@ -3072,19 +3201,15 @@ def _probe_loop() -> None:
                     f"s3e={_empty(_slot_empty_tmpl[2], s3_c)}"
                 )
 
+            def _eff_thr(key: str, base_thr: int) -> int:
+                if base_thr <= 0:
+                    return 0
+                return max(2, min(95, base_thr + pot_jit[key]))
+
             def _try_pot(key: str, pct: int, thr: int, slot_idx: int, slot_c,
-                         last_pot_d, label: str):
-                # Slot vazio (sem pocoes): nao tenta beber — evita apertar a
-                # tecla de um slot sem pot.
+                         last_pot_d, label: str, big_drop: bool = False):
                 if _empty(_slot_empty_tmpl[slot_idx], slot_c):
                     return
-                # Debounce por slot: nao re-bebe o mesmo slot ate a barra ter
-                # tempo de refletir a cura (evita pot dupla). Gauss ~300ms.
-                #
-                # Encolhe com a gravidade: se a vida CONTINUA caindo depois da
-                # primeira pocao, esperar 450ms pela segunda e o que mata. No
-                # limiar mantem os ~300ms (evita desperdicio); perto do zero
-                # cai pro piso. Continua gaussiano.
                 sev_cd = 0.0 if thr <= 0 else max(0.0, min(1.0, (thr - pct) / float(thr)))
                 cd_mean = _POT_CD_MEAN - sev_cd * (_POT_CD_MEAN - _POT_CD_LO)
                 cd = max(_POT_CD_LO * (1.0 - 0.4 * sev_cd),
@@ -3094,44 +3219,38 @@ def _probe_loop() -> None:
                 if not (_ic and _can_probe()):
                     return
                 try:
-                    # Micro-reacao humana gaussiana antes de apertar — quebra o
-                    # padrao de reacao instantanea/identica do macro.
-                    #
-                    # A media escala com a GRAVIDADE: no limiar usa a reacao
-                    # cheia; quanto mais fundo abaixo dele, mais rapida, ate o
-                    # piso. Isso corta latencia justamente quando ela mata, e
-                    # continua humano — gente reage mais rapido a susto maior.
-                    # A gaussiana permanece, entao nao vira tempo fixo.
                     sev  = 0.0 if thr <= 0 else max(0.0, min(1.0, (thr - pct) / float(thr)))
-                    mean = _POT_REACT_MEAN - sev * (_POT_REACT_MEAN - _POT_REACT_LO)
-                    react = max(_POT_REACT_LO,
-                                min(_POT_REACT_HI,
-                                    random.gauss(mean, _POT_REACT_STD * (1.0 - 0.5 * sev))))
+                    crit_floor = max(1, int(thr * 0.65))
+                    if pct > crit_floor and random.random() < 0.15:
+                        # Leve distracao humana quando a barra nao esta critica
+                        react = random.uniform(0.32, 0.62)
+                    else:
+                        mean = _POT_REACT_MEAN - sev * (_POT_REACT_MEAN - _POT_REACT_LO)
+                        react = max(_POT_REACT_LO,
+                                    min(_POT_REACT_HI,
+                                        random.gauss(mean, _POT_REACT_STD * (1.0 - 0.5 * sev))))
                     time.sleep(react)
-                    _ic.send_key(key, hold_sec=random.uniform(0.02, 0.04))
+                    _ic.send_key(key, hold_sec=random.uniform(0.022, 0.052))
                     last_pot_d[key] = time.monotonic()
                     if key == '1':
                         state.last_hp_pot = last_pot_d[key]
+                        # Susto humano em queda brusca (>=15%): ocasional double-pot
+                        if big_drop and random.random() < 0.07 and _can_probe():
+                            time.sleep(random.uniform(0.12, 0.26))
+                            _ic.send_key('1', hold_sec=random.uniform(0.022, 0.048))
+                            last_pot_d['1'] = time.monotonic()
+                            state.last_hp_pot = last_pot_d['1']
+                    # Sorteia novo limiar movel (+-15%) para o proximo ciclo
+                    pot_jit[key] = random.randint(-15, 15)
                     critical = pct <= max(1, thr // 2)
                     tag = "CRIT" if critical else "FIRED"
-                    _log(f"[POT] {label} {tag} pct={pct}% thr={thr}% react={react*1000:.0f}ms")
+                    _log(f"[POT] {label} {tag} pct={pct}% thr={thr}% next_jit={pot_jit[key]:+d}% react={react*1000:.0f}ms")
                 except Exception as e:
                     _log(f"[ERR] {label} send_key EXC: {type(e).__name__}: {e}")
 
-            # Repot (Wartale): slot vazio por _REPOT_CONFIRM ticks seguidos ->
-            # reabastece pela mochila. Roda INLINE (mesma thread do pot) pra
-            # nunca competir com o pot pela serial. Backoff exponencial impede
-            # loop infinito quando a mochila tambem esta sem pocao.
+            # Repot apenas quando algum slot de pocao do bracelete acabar
+            # (vazio por _REPOT_CONFIRM ticks seguidos), com backoff exponencial.
             did_repot = False
-            if (state.run_secs >= state.next_repot_at
-                    and not state.syncing and _can_probe()):
-                if _repot_todos():
-                    _log(f"[INV] repot preventivo feito aos "
-                         f"{state.run_secs / 60.0:.0f} min de bot ativo")
-                    state.next_repot_at = state.run_secs + _REPOT_ALL_EVERY
-                    _next_refresh = 0.0
-                    continue
-                state.next_repot_at = state.run_secs + 30.0
             now_r = time.monotonic()
             for _i in range(3):
                 if not _empty(_slot_empty_tmpl[_i], (s1_c, s2_c, s3_c)[_i]):
@@ -3175,17 +3294,28 @@ def _probe_loop() -> None:
             def _low(pct: int, thr: int) -> bool:
                 return 0 <= pct < thr
 
-            hp_low = _low(hp_pct, _settings.pot_hp_pct)
+            thr_hp = _eff_thr('1', _settings.pot_hp_pct)
+            thr_sp = _eff_thr('2', _settings.pot_sp_pct)
+            thr_mp = _eff_thr('3', _settings.pot_mp_pct)
+
+            hp_big_drop = (prev_hp_pct >= 0 and hp_pct >= 0
+                           and (prev_hp_pct - hp_pct) >= 15)
+            prev_hp_pct = hp_pct
+
+            hp_low = _low(hp_pct, thr_hp)
             state.hp_low = hp_low
             state.hp_pct = hp_pct
-            state.hp_critical = hp_low and hp_pct <= max(1, _settings.pot_hp_pct // 2)
+            state.hp_critical = (
+                0 <= hp_pct <= max(1, _settings.pot_hp_pct // 2)
+            )
 
             if hp_low:
-                _try_pot('1', hp_pct, _settings.pot_hp_pct, 0, s1_c, last_pot, 'hp')
-            if _low(sp_pct, _settings.pot_sp_pct):
-                _try_pot('2', sp_pct, _settings.pot_sp_pct, 1, s2_c, last_pot, 'sp')
-            if _low(mp_pct, _settings.pot_mp_pct):
-                _try_pot('3', mp_pct, _settings.pot_mp_pct, 2, s3_c, last_pot, 'mp')
+                _try_pot('1', hp_pct, thr_hp, 0, s1_c, last_pot, 'hp',
+                         big_drop=hp_big_drop)
+            if _low(sp_pct, thr_sp):
+                _try_pot('2', sp_pct, thr_sp, 1, s2_c, last_pot, 'sp')
+            if _low(mp_pct, thr_mp):
+                _try_pot('3', mp_pct, thr_mp, 2, s3_c, last_pot, 'mp')
 
             # (scan de Soul movido pra _soul_loop, thread separada — antes ele
             #  bloqueava o pot por segundos a cada poll de 1s)
@@ -3537,21 +3667,33 @@ def _habit_cam_nudge() -> float | None:
 
 
 def _habit_mouse_wander() -> None:
-    """Cacoete 4: passeio ocioso de mouse (sem clicar) e retorno."""
+    """Cacoete 4: passeio ocioso de mouse por longos trajetos na tela e retorno."""
     if _ic is None:
         return
     orig = _cursor_pos()
     if orig is None:
         return
-    dx = random.choice((-1, 1)) * random.randint(30, 80)
-    dy = random.choice((-1, 1)) * random.randint(15, 55)
+    dims = _viewport_dims()
+    dx = random.choice((-1, 1)) * random.randint(70, 220)
+    dy = random.choice((-1, 1)) * random.randint(40, 140)
+    if dims is not None:
+        w, h, ox, oy = dims
+        tx = max(ox + 20, min(ox + w - 20, orig[0] + dx))
+        ty = max(oy + 20, min(oy + h - 20, orig[1] + dy))
+        dx, dy = tx - orig[0], ty - orig[1]
     _human_move(_ic, dx, dy,
-                steps=random.randint(8, 14),
-                total_ms=random.uniform(90.0, 190.0))
-    _habit_wait(random.uniform(0.4, 1.2))
+                steps=random.randint(12, 22),
+                total_ms=random.uniform(140.0, 310.0))
+    if _habit_wait(random.uniform(0.3, 1.0)) and random.random() < 0.45:
+        dx2 = random.choice((-1, 1)) * random.randint(40, 110)
+        dy2 = random.choice((-1, 1)) * random.randint(25, 80)
+        _human_move(_ic, dx2, dy2,
+                    steps=random.randint(8, 16),
+                    total_ms=random.uniform(90.0, 210.0))
+        _habit_wait(random.uniform(0.25, 0.8))
     if not state.stop and state.active:
         _move_cursor_to(_ic, orig[0], orig[1])
-    _log("[HABIT] mouse wander")
+    _log("[HABIT] mouse wander (long)")
 
 
 def _habit_distraction() -> None:
@@ -3564,15 +3706,41 @@ def _habit_distraction() -> None:
     _log(f"[HABIT] distraction pause ({pause:.1f}s)")
 
 
+def _habit_long_pause() -> None:
+    """Cacoete 6: pausa longa organica (20-55s) a cada 35-75 min se HP >= 80%.
+    Mantem o _probe_loop ativo e aborta imediatamente se o HP cair (< 65%
+    ou hp_low/hp_critical), evitando risco de morte."""
+    if state.hp_pct >= 0 and state.hp_pct < 80:
+        return
+    pause = random.uniform(20.0, 55.0)
+    deadline = time.monotonic() + pause
+    with state.lock:
+        state.organic_pause_until = deadline
+        state.user_mouse_until = max(state.user_mouse_until, deadline)
+    _log(f"[HABIT] long session pause ({pause:.1f}s)")
+    try:
+        while time.monotonic() < deadline and not state.stop:
+            if (not state.active or state.hp_critical or state.hp_low
+                    or (state.hp_pct >= 0 and state.hp_pct < 65)):
+                _log("[HABIT] long pause aborted (HP/estado)")
+                break
+            time.sleep(0.15)
+    finally:
+        with state.lock:
+            state.organic_pause_until = 0.0
+            state.user_mouse_until = min(state.user_mouse_until, time.monotonic())
+
+
 def _habit_loop() -> None:
     """Executa cacoetes humanos espacados e independentes enquanto o bot esta
     ativo e ocioso (nunca compete com pot, rebuff ou repot)."""
     specs = (
-        ("loot",        45.0,  180.0, _habit_loot_peek),
-        ("bag",        180.0,  600.0, _habit_bag_peek),
-        ("cam",         60.0,  240.0, _habit_cam_nudge),
-        ("wander",      60.0,  180.0, _habit_mouse_wander),
-        ("distract",    90.0,  300.0, _habit_distraction),
+        ("loot",         45.0,  180.0, _habit_loot_peek),
+        ("bag",         180.0,  600.0, _habit_bag_peek),
+        ("cam",          60.0,  240.0, _habit_cam_nudge),
+        ("wander",       60.0,  180.0, _habit_mouse_wander),
+        ("distract",     90.0,  300.0, _habit_distraction),
+        ("long_pause", 2100.0, 4500.0, _habit_long_pause),
     )
     now = time.monotonic()
     next_at = {
@@ -3634,6 +3802,36 @@ def _watchdog_loop() -> None:
                          daemon=True, name=_tname()).start()
 
 
+def _next_rebuff_wait(base_sec: float, prev_offset: float | None) -> tuple[float, float]:
+    """Sorteia o intervalo do proximo rebuff em segundos quebrados.
+
+    Adiciona variacao de 10s a 60s pra cima ou pra baixo da base configurada,
+    garantindo que o offset nao fique proximo do anterior (>= 18s de distancia).
+    """
+    best_off = 0.0
+    best_dist = -1.0
+    for _ in range(24):
+        sign = random.choice((-1.0, 1.0))
+        mag = random.uniform(10.0, 60.0)
+        cand = sign * mag
+        # Evita numeros redondos demais (ex: :00, :30)
+        if abs((base_sec + cand) % 30.0) < 2.5:
+            cand += sign * random.uniform(3.0, 7.0)
+            cand = max(-60.0, min(60.0, cand))
+        if prev_offset is None:
+            best_off = cand
+            break
+        dist = abs(cand - prev_offset)
+        if dist >= 18.0:
+            best_off = cand
+            break
+        if dist > best_dist:
+            best_dist = dist
+            best_off = cand
+    wait = max(60.0, base_sec + best_off)
+    return wait, best_off
+
+
 def _sync_scheduler() -> None:
     _log("[SYNC] waiting for activation")
     while not state.active and not state.stop:
@@ -3650,12 +3848,11 @@ def _sync_scheduler() -> None:
     state.ready = True
     _log("[SYNC] ready")
 
-    # Cadencia EXATA, sem jitter (pedido do usuario): o rebuff bate sempre no
-    # intervalo configurado. O deadline seguinte e ancorado no ANTERIOR, nao no
-    # fim do ciclo — assim um sync que demorou (por espera de vida, por exemplo)
-    # nao empurra todos os proximos e o intervalo nao acumula atraso.
-    deadline = time.monotonic() + _settings.rebuff_minutes * 60.0
+    base = _settings.rebuff_minutes * 60.0
+    wait, prev_off = _next_rebuff_wait(base, None)
+    deadline = time.monotonic() + wait
     state.next_sync_at = deadline
+    _log(f"[SYNC] next rebuff in {int(wait // 60)}:{int(wait % 60):02d} (off={prev_off:+.1f}s)")
 
     while not state.stop:
         while time.monotonic() < deadline and not state.stop:
@@ -3670,13 +3867,12 @@ def _sync_scheduler() -> None:
         if state.stop:
             break
 
-        base = _settings.rebuff_minutes * 60.0
-        deadline += base
-        agora = time.monotonic()
-        if deadline <= agora:          # ciclo passou do proprio intervalo
-            deadline = agora + base
-        state.next_sync_at = deadline
         _run_sync()
+        base = _settings.rebuff_minutes * 60.0
+        wait, prev_off = _next_rebuff_wait(base, prev_off)
+        deadline = time.monotonic() + wait
+        state.next_sync_at = deadline
+        _log(f"[SYNC] next rebuff in {int(wait // 60)}:{int(wait % 60):02d} (off={prev_off:+.1f}s)")
 
 
 WM_HOTKEY    = 0x0312
@@ -3905,9 +4101,11 @@ def main() -> None:
         on_use=_set_active_profile,
         on_state_change=_save_hud_state,
         get_active=_is_active,
+        get_organic_pause=_is_organic_pause,
         get_rebuff_eta=_rebuff_eta,
         get_repot_eta=_repot_eta,
         get_idle_eta=_idle_eta,
+        get_viewport=_viewport_dims,
         resolutions=resolution_keys(),
         get_resolution=_current_resolution,
         capture_ratio=_capture_ratio,

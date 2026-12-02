@@ -68,6 +68,8 @@ class HUD:
         get_rebuff_eta: Callable[[], float] = None,
         get_repot_eta: Callable[[], float] = None,
         get_idle_eta: Callable[[], float] = None,
+        get_viewport: Callable[[], tuple] = None,
+        get_organic_pause: Callable[[], bool] = None,
         war_bars_opt: bool = False,
     ):
         self._runtime    = settings
@@ -81,6 +83,8 @@ class HUD:
         self._get_eta    = get_rebuff_eta
         self._get_rep    = get_repot_eta
         self._get_idle   = get_idle_eta
+        self._get_vp     = get_viewport
+        self._get_org    = get_organic_pause
         self._resolutions = resolutions or []
         self._get_res     = get_resolution
         self._capture     = capture_ratio
@@ -144,6 +148,8 @@ class HUD:
         self._rep_txt     = None
         self._idle_lbl    = None   # regressivo do proximo double click
         self._idle_txt    = None
+        self._sz_lbl      = None   # status da Safe Zone
+        self._sz_overlay  = None
 
     # ── thread entrypoint ─────────────────────────────────────────────────
     def run(self):
@@ -426,6 +432,27 @@ class HUD:
                  font=("Segoe UI", 8)).pack(side="left", padx=(6, 0))
         cmb_ac.bind("<<ComboboxSelected>>", lambda e: self._mark_dirty())
         self._tk_vars["autoclick_secs"] = v_ac
+
+        # Safe Zone (area tracejada onde o mouse pode passar mas nunca clicar)
+        tk.Frame(frame, bg="#2a2a2a", height=1).pack(fill="x", pady=(8, 6))
+        tk.Label(frame, text="Safe Zone (mouse passa, mas NAO clica):",
+                 bg=_BG, fg=_FG, font=("Segoe UI", 9)).pack(anchor="w")
+        self._sz_lbl = tk.Label(frame, text="", bg=_BG, fg=_MUTED,
+                                font=("Segoe UI", 8))
+        self._sz_lbl.pack(anchor="w", pady=(1, 4))
+        sz_row = tk.Frame(frame, bg=_BG)
+        sz_row.pack(fill="x")
+        tk.Button(
+            sz_row, text="Tracejar Safe Zone", command=self._open_safe_zone_mapper,
+            bg=_PANEL, fg=_FG, activebackground=_ACTIVE, activeforeground="white",
+            bd=0, padx=10, pady=4, font=("Segoe UI", 8, "bold"), cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            sz_row, text="Limpar", command=self._clear_safe_zone,
+            bg=_PANEL, fg=_MUTED, activebackground=_DANGER, activeforeground="white",
+            bd=0, padx=8, pady=4, font=("Segoe UI", 8), cursor="hand2",
+        ).pack(side="left", padx=(6, 0))
+        self._refresh_sz_label()
 
         # Rebuff + start with buff
         tk.Frame(frame, bg="#2a2a2a", height=1).pack(fill="x", pady=(8, 6))
@@ -825,6 +852,118 @@ class HUD:
                     var.set(str(val))
             else:
                 var.set(val)
+        self._refresh_sz_label()
+
+    def _refresh_sz_label(self):
+        if self._sz_lbl is None:
+            return
+        on = bool(getattr(self._working, "safe_zone_on", False))
+        if not on:
+            self._sz_lbl.config(text="Nao definida (clica em qualquer area)", fg=_MUTED)
+        else:
+            x1 = getattr(self._working, "safe_zone_x1", 0.0) * 100
+            y1 = getattr(self._working, "safe_zone_y1", 0.0) * 100
+            x2 = getattr(self._working, "safe_zone_x2", 0.0) * 100
+            y2 = getattr(self._working, "safe_zone_y2", 0.0) * 100
+            self._sz_lbl.config(
+                text=f"Ativa: ({x1:.0f}%,{y1:.0f}%) -> ({x2:.0f}%,{y2:.0f}%)",
+                fg=_SUCCESS)
+
+    def _clear_safe_zone(self):
+        self._working.safe_zone_on = False
+        self._working.safe_zone_x1 = 0.0
+        self._working.safe_zone_y1 = 0.0
+        self._working.safe_zone_x2 = 0.0
+        self._working.safe_zone_y2 = 0.0
+        self._refresh_sz_label()
+        self._mark_dirty()
+
+    def _open_safe_zone_mapper(self):
+        if self._sz_overlay is not None:
+            try:
+                self._sz_overlay.destroy()
+            except Exception:
+                pass
+            self._sz_overlay = None
+
+        vp = None
+        if self._get_vp is not None:
+            try:
+                vp = self._get_vp()
+            except Exception:
+                vp = None
+        if vp is not None:
+            w, h, ox, oy = vp
+        else:
+            w = self.root.winfo_screenwidth()
+            h = self.root.winfo_screenheight()
+            ox, oy = 0, 0
+
+        ov = tk.Toplevel(self.root)
+        ov.overrideredirect(True)
+        ov.attributes("-topmost", True)
+        ov.attributes("-alpha", 0.30)
+        ov.geometry(f"{w}x{h}+{ox}+{oy}")
+        ov.configure(bg="#0a0a0a")
+        self._sz_overlay = ov
+
+        cv = tk.Canvas(ov, width=w, height=h, bg="#0a0a0a",
+                       highlightthickness=0, cursor="crosshair")
+        cv.pack(fill="both", expand=True)
+        cv.create_text(
+            w // 2, 28,
+            text="Arraste para tracejar a Safe Zone (sem clique) | ESC ou botao direito cancela",
+            fill="white", font=("Segoe UI", 11, "bold"),
+        )
+        if bool(getattr(self._working, "safe_zone_on", False)):
+            px1 = int(getattr(self._working, "safe_zone_x1", 0.0) * w)
+            py1 = int(getattr(self._working, "safe_zone_y1", 0.0) * h)
+            px2 = int(getattr(self._working, "safe_zone_x2", 0.0) * w)
+            py2 = int(getattr(self._working, "safe_zone_y2", 0.0) * h)
+            cv.create_rectangle(px1, py1, px2, py2,
+                                outline="#38bdf8", width=2, dash=(6, 4))
+
+        drag = {"x0": 0, "y0": 0, "rect": None}
+
+        def _cancel(_e=None):
+            self._sz_overlay = None
+            try:
+                ov.destroy()
+            except Exception:
+                pass
+
+        def _down(e):
+            drag["x0"], drag["y0"] = e.x, e.y
+            if drag["rect"] is not None:
+                cv.delete(drag["rect"])
+            drag["rect"] = cv.create_rectangle(
+                e.x, e.y, e.x, e.y, outline="#ef4444", width=2, dash=(6, 4)
+            )
+
+        def _move(e):
+            if drag["rect"] is not None:
+                cv.coords(drag["rect"], drag["x0"], drag["y0"], e.x, e.y)
+
+        def _up(e):
+            x0, y0 = drag["x0"], drag["y0"]
+            x1, y1 = min(x0, e.x), min(y0, e.y)
+            x2, y2 = max(x0, e.x), max(y0, e.y)
+            if (x2 - x1) >= 10 and (y2 - y1) >= 10:
+                self._working.safe_zone_x1 = max(0.0, min(1.0, x1 / float(w)))
+                self._working.safe_zone_y1 = max(0.0, min(1.0, y1 / float(h)))
+                self._working.safe_zone_x2 = max(0.0, min(1.0, x2 / float(w)))
+                self._working.safe_zone_y2 = max(0.0, min(1.0, y2 / float(h)))
+                self._working.safe_zone_on = True
+                self._refresh_sz_label()
+                self._mark_dirty()
+            _cancel()
+
+        cv.bind("<ButtonPress-1>", _down)
+        cv.bind("<B1-Motion>", _move)
+        cv.bind("<ButtonRelease-1>", _up)
+        cv.bind("<Button-3>", _cancel)
+        ov.bind("<Escape>", _cancel)
+        ov.focus_force()
 
     # ── rename ────────────────────────────────────────────────────────────
     def _do_rename(self):
@@ -978,11 +1117,22 @@ class HUD:
         if self._mini is None or self._mini_lbl is None:
             return
         state = bool(active)
-        if self._badge_state == state:
+        org = False
+        if state and self._get_org is not None:
+            try:
+                org = bool(self._get_org())
+            except Exception:
+                org = False
+        key = (state, org)
+        if self._badge_state == key:
             return
-        self._badge_state = state
-        bg = _SUCCESS if state else _DANGER
-        txt = "● Executando" if state else "● Parado"
+        self._badge_state = key
+        if not state:
+            bg, txt = _DANGER, "● Parado"
+        elif org:
+            bg, txt = "#d97706", "● EM PAUSA ORGANICA"
+        else:
+            bg, txt = _SUCCESS, "● Executando"
         try:
             self._mini.configure(bg=bg)
             self._mini_lbl.configure(text=txt, bg=bg)
