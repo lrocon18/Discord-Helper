@@ -936,19 +936,60 @@ def _human_hold(lo: float = 0.07, hi: float = 0.13) -> float:
     return max(lo * 0.85, min(hi * 1.15, t))
 
 
-def _human_move(ic, dx: int, dy: int, steps: int = 0, total_ms: float = 0.0) -> None:
-    # Quadratic Bezier from current pos to (dx, dy) with random perpendicular
-    # control-point offset. Steps emitted as relative deltas via Interception
-    # — kernel-level, indistinguishable from physical mouse.
+def _fatigue_profile() -> tuple[int, float, float]:
+    """Ciclo de fadiga de 2h em degraus de 20 minutos (0..5, reseta em 2h).
+
+    Retorna (stage, speed_mult, pause_mult):
+      - speed_mult > 1.0 deixa movimentos do mouse gradualmente mais lentos
+      - pause_mult > 1.0 espaca mais as sessoes/movimentos conforme cansa
+    """
+    cycle = state.run_secs % 7200.0
+    stage = min(5, int(cycle // 1200.0))
+    speed_table = (
+        (0.92, 1.04),   # 0-20m
+        (1.04, 1.16),   # 20-40m
+        (1.14, 1.28),   # 40-60m
+        (1.24, 1.42),   # 60-80m
+        (1.34, 1.56),   # 80-100m
+        (1.44, 1.72),   # 100-120m (reseta apos 2h)
+    )
+    pause_table = (
+        (0.86, 1.02),
+        (1.02, 1.18),
+        (1.16, 1.36),
+        (1.32, 1.55),
+        (1.48, 1.75),
+        (1.65, 1.98),
+    )
+    slo, shi = speed_table[stage]
+    plo, phi = pause_table[stage]
+    return stage, random.uniform(slo, shi), random.uniform(plo, phi)
+
+
+def _human_move(ic, dx: int, dy: int, steps: int = 0, total_ms: float = 0.0,
+                overshoot: bool = True) -> None:
+    # Bezier quadratica com easing fisiologico minimo-jerk (curva em S),
+    # escala pelo ciclo de fadiga de 2h e overshoot ocasional em trajetos >70px.
     if ic is None:
         return
     if steps <= 0:
-        steps = random.randint(8, 16)
+        steps = random.randint(9, 17)
     if total_ms <= 0.0:
         total_ms = random.uniform(80.0, 200.0)
 
+    _, speed_mult, _ = _fatigue_profile()
+    total_ms *= speed_mult
+
     dist = (dx * dx + dy * dy) ** 0.5
-    # perpendicular offset magnitude: scales with distance, clamped
+    do_over = overshoot and dist > 70.0 and random.random() < 0.18
+    if do_over and dist > 0.5:
+        over_px = random.uniform(3.0, 9.0)
+        ux, uy = dx / dist, dy / dist
+        tx_ = dx + ux * over_px + random.uniform(-2.0, 2.0)
+        ty_ = dy + uy * over_px + random.uniform(-2.0, 2.0)
+    else:
+        tx_, ty_ = float(dx), float(dy)
+
     perp = random.gauss(0.0, max(1.5, dist * 0.18))
     perp = max(-dist * 0.45, min(dist * 0.45, perp))
     if dist > 0.5:
@@ -956,26 +997,37 @@ def _human_move(ic, dx: int, dy: int, steps: int = 0, total_ms: float = 0.0) -> 
         ny =  dx / dist
     else:
         nx = ny = 0.0
-    cx = dx * 0.5 + nx * perp
-    cy = dy * 0.5 + ny * perp
+    cx = tx_ * 0.5 + nx * perp
+    cy = ty_ * 0.5 + ny * perp
 
     prev_x = prev_y = 0.0
     step_sleep = (total_ms / 1000.0) / steps
     for i in range(1, steps + 1):
-        t = i / steps
+        r = i / steps
+        # Curva minimo-jerk: acelera no inicio, desacelera na chegada
+        t = r * r * r * (10.0 + r * (-15.0 + 6.0 * r))
         u = 1.0 - t
-        px = 2 * u * t * cx + (t * t) * dx
-        py = 2 * u * t * cy + (t * t) * dy
+        px = 2 * u * t * cx + (t * t) * tx_
+        py = 2 * u * t * cy + (t * t) * ty_
         ddx = int(round(px - prev_x))
         ddy = int(round(py - prev_y))
         if ddx or ddy:
             ic.move_relative(ddx, ddy)
         prev_x += ddx
         prev_y += ddy
-        # jittered per-step sleep (5-15ms typical)
         jitter = random.gauss(step_sleep, step_sleep * 0.25)
-        jitter = max(0.003, min(0.020, jitter))
+        jitter = max(0.003, min(0.025, jitter))
         time.sleep(jitter)
+
+    if do_over:
+        corr_x = int(round(dx - prev_x))
+        corr_y = int(round(dy - prev_y))
+        if corr_x or corr_y:
+            time.sleep(random.uniform(0.022, 0.060))
+            _human_move(ic, corr_x, corr_y,
+                        steps=random.randint(3, 6),
+                        total_ms=random.uniform(28.0, 65.0),
+                        overshoot=False)
 
 
 def _cursor_pos() -> tuple[int, int] | None:
@@ -1022,7 +1074,7 @@ def _move_cursor_to(ic, tx: int, ty: int) -> bool:
         if max(abs(dx), abs(dy)) > _MOVE_COARSE_MIN:
             req_x = int(dx / gain_x)
             req_y = int(dy / gain_y)
-            _human_move(ic, req_x, req_y)
+            _human_move(ic, req_x, req_y, overshoot=False)
             time.sleep(random.uniform(0.03, 0.06))
             new = _cursor_pos()
             if new is None:
@@ -1171,6 +1223,80 @@ def _ensure_outside_safe_zone(ic) -> bool:
     return cur is not None and not _in_safe_zone(cur[0], cur[1], dims)
 
 
+def _spot_motion_target(dims) -> tuple[int, int] | None:
+    """Checagem visual leve na faixa +-1/3 ao redor do personagem (centro).
+
+    Captura dois micro-frames espacados por ~100ms (step=10px) para achar onde
+    ha movimento real de mobs/combate na esquerda ou direita, ignorando o
+    miolo do proprio personagem e a Safe Zone.
+    """
+    if dims is None or _cam_held:
+        return None
+    w, h, ox, oy = dims
+    if w < 300 or h < 240:
+        return None
+    rx = ox + w // 6
+    ry = oy + h // 4
+    rw = (2 * w) // 3
+    rh = h // 2
+    hdc = user32.GetDC(None)
+    try:
+        f1 = _capture_region(hdc, rx, ry, rw, rh)
+        if f1 is None:
+            return None
+        time.sleep(random.uniform(0.085, 0.130))
+        f2 = _capture_region(hdc, rx, ry, rw, rh)
+        if f2 is None:
+            return None
+    finally:
+        user32.ReleaseDC(None, hdc)
+
+    cols, rows = 8, 4
+    cw_cell = max(1, rw // cols)
+    ch_cell = max(1, rh // rows)
+    step = 10
+    scored = []
+    for r in range(rows):
+        y0 = r * ch_cell
+        y1 = min(rh, (r + 1) * ch_cell)
+        for c in range(cols):
+            # Ignora centro imediato do personagem
+            if c in (3, 4) and r in (1, 2):
+                continue
+            x0 = c * cw_cell
+            x1 = min(rw, (c + 1) * cw_cell)
+            cx_abs = rx + (x0 + x1) // 2
+            cy_abs = ry + (y0 + y1) // 2
+            if _in_safe_zone(cx_abs, cy_abs, dims):
+                continue
+            diff = 0
+            cnt = 0
+            for py in range(y0, y1, step):
+                row_off = py * rw
+                for px in range(x0, x1, step):
+                    i = (row_off + px) * 4
+                    diff += (abs(f1[i] - f2[i])
+                             + abs(f1[i + 1] - f2[i + 1])
+                             + abs(f1[i + 2] - f2[i + 2]))
+                    cnt += 1
+            if cnt > 0:
+                avg = diff / float(cnt * 3)
+                if avg > 14.0:
+                    scored.append((avg, cx_abs, cy_abs))
+
+    if not scored:
+        return None
+    scored.sort(reverse=True)
+    top = scored[:min(3, len(scored))]
+    _, tx, ty = random.choice(top)
+    tx += random.randint(-22, 22)
+    ty += random.randint(-16, 16)
+    if _in_safe_zone(tx, ty, dims):
+        return None
+    return (max(ox + 20, min(ox + w - 20, tx)),
+            max(oy + 20, min(oy + h - 20, ty)))
+
+
 def _move_before_combat_click(ic) -> None:
     """Verifica a posicao atual do mouse, realiza movimentos irregulares
     (incluindo trajetos longos pela tela em ~32% dos ciclos) e evita clicar
@@ -1217,21 +1343,25 @@ def _move_before_combat_click(ic) -> None:
 
         ax, ay = _combat_anchor
 
-        # Em ~32% dos ciclos faz um trajeto longo irregular pela tela antes
-        # (pode passar pela Safe Zone, mas nunca clica dentro dela).
-        if dims is not None and random.random() < 0.32:
+        # Em ~38% dos ciclos, tenta guiar o clique para onde ha movimento real
+        # de mob na faixa +-1/3 (ou faz um trajeto longo irregular pela tela).
+        if dims is not None and random.random() < 0.38:
             w, h, ox, oy = dims
-            lx = cur[0] + random.choice((-1, 1)) * random.randint(90, 240)
-            ly = cur[1] + random.choice((-1, 1)) * random.randint(50, 150)
-            lx = max(ox + 20, min(ox + w - 20, lx))
-            ly = max(oy + 20, min(oy + h - 20, ly))
+            spot = _spot_motion_target(dims) if random.random() < 0.65 else None
+            if spot is not None:
+                lx, ly = spot
+            else:
+                lx = cur[0] + random.choice((-1, 1)) * random.randint(90, 240)
+                ly = cur[1] + random.choice((-1, 1)) * random.randint(50, 150)
+                lx = max(ox + 20, min(ox + w - 20, lx))
+                ly = max(oy + 20, min(oy + h - 20, ly))
             _human_move(ic, lx - cur[0], ly - cur[1],
                         steps=random.randint(12, 22),
                         total_ms=random.uniform(130.0, 290.0))
             _sleep_human(0.05, 0.16)
             cur = _cursor_pos() or (lx, ly)
-            # No modo "so mover o mouse" (autoclick off), pode encerrar aqui
-            if not getattr(_settings, "autoclick_enabled", True):
+            # Se guiou para um mob detectado ou esta no modo "so mover", clica/encerra aqui
+            if spot is not None or not getattr(_settings, "autoclick_enabled", True):
                 _combat_last_pos = cur
                 _combat_clicks_left -= 1
                 return
@@ -2731,7 +2861,7 @@ def _buff_monitor() -> None:
     _log("[BUF] monitor on")
 
     while not state.stop:
-        deadline = time.monotonic() + _BUFF_VERIFY_PERIOD
+        deadline = time.monotonic() + _BUFF_VERIFY_PERIOD * random.uniform(0.75, 1.35)
         while time.monotonic() < deadline and not state.stop:
             time.sleep(0.5)
         if state.stop:
@@ -2782,7 +2912,9 @@ def _buff_monitor() -> None:
             _log(f"[BUF] scan {' '.join(estado)}")
 
             now = time.monotonic()
-            for b in prontos:
+            recast_order = list(prontos)
+            random.shuffle(recast_order)
+            for b in recast_order:
                 if faltas[b] < _BUFF_MISS_CONFIRM:
                     continue
                 if now - last_recast[b] < _BUFF_RECAST_CD or not (_ic and _can_tick()):
@@ -2926,7 +3058,9 @@ def _repot_slot(slot_idx: int, slot_pos: tuple | None = None) -> bool:
         # Cursor volta pro ponto de origem ANTES de fechar — o jogo usa a
         # posicao do mouse pra mirar/andar, entao nao pode ficar na mochila.
         if origin is not None:
-            _move_cursor_to(_ic, origin[0], origin[1])
+            jx = random.choice((-1, 1)) * random.randint(2, 6)
+            jy = random.choice((-1, 1)) * random.randint(2, 5)
+            _move_cursor_to(_ic, origin[0] + jx, origin[1] + jy)
         if inv_open:
             try:
                 _sleep_human(0.10, 0.22)
@@ -3018,7 +3152,9 @@ def _repot_todos() -> int:
         _log(f"[ERR] repot preventivo: {type(e).__name__}: {e}")
     finally:
         if origin is not None:
-            _move_cursor_to(_ic, origin[0], origin[1])
+            jx = random.choice((-1, 1)) * random.randint(2, 6)
+            jy = random.choice((-1, 1)) * random.randint(2, 5)
+            _move_cursor_to(_ic, origin[0] + jx, origin[1] + jy)
         if inv_open:
             try:
                 _sleep_human(0.10, 0.22)
@@ -3041,6 +3177,7 @@ def _probe_loop() -> None:
         pot_streak        = {'1': 0, '2': 0, '3': 0}
         pot_lock_until    = {'1': 0.0, '2': 0.0, '3': 0.0}
         prev_hp_pct       = -1
+        dead_since        = 0.0
         empty_since       = [0.0, 0.0, 0.0]  # monotonic em que o slot ficou vazio
         last_repot        = [0.0, 0.0, 0.0]
         repot_tries       = [0, 0, 0]     # tentativas seguidas sem resolver
@@ -3382,6 +3519,24 @@ def _probe_loop() -> None:
                 0 <= hp_pct <= max(1, _settings.pot_hp_pct // 2)
             )
 
+            # Deteccao de morte: HP em 0% sustentado por >=4s com macro ativo
+            if (state.active and state.ready and hp_x is not None
+                    and hp_pct == 0 and _target_window_focused()):
+                if dead_since == 0.0:
+                    dead_since = time.monotonic()
+                elif time.monotonic() - dead_since >= 4.0:
+                    dead_since = 0.0
+                    _log("[SVC] morte detectada (HP 0% >= 4s) — desligando macro")
+                    _cam_release()
+                    _reb_release()
+                    with state.lock:
+                        state.active = False
+                    threading.Thread(target=_beep, args=(480, 220),
+                                     daemon=True, name=_tname()).start()
+                    continue
+            else:
+                dead_since = 0.0
+
             if hp_low:
                 _try_pot('1', hp_pct, thr_hp, 0, s1_c, last_pot, 'hp',
                          big_drop=hp_big_drop)
@@ -3610,49 +3765,168 @@ def _reb_hold() -> None:
 
 
 def _camera_loop() -> None:
-    """Gira a camera pra direita enquanto o bot roda.
-
-    Serve pras skills targetaveis: com a tela varrendo, os mobs entram no campo
-    de mira sem precisar mover o personagem.
-
-    Cede lugar a tudo que importa mais — _can_tick() ja barra durante pot
-    critico, rebuff, repot e quando a janela nao esta em foco. Toque curto na
-    seta, nao tecla presa.
-    """
+    """Gira a camera de forma intermitente (humanizada) enquanto o bot roda:
+    alterna sessoes de giro (4.2-17.8s), pausas (1.4-4.9s) e micro-ajustes
+    ocasionais para o lado oposto."""
     global _cam_held
+    hold_until = 0.0
+    pause_until = 0.0
     try:
         while not state.stop:
-            # Segura enquanto o bot roda E a janela do jogo esta em foco. O foco
-            # e obrigatorio: com a tecla presa e o alt-tab dado, a seta iria pro
-            # aplicativo que estiver na frente.
-            #
-            # NAO usa _can_tick(): o rebuff nao interrompe o giro, que e o que
-            # "sem parar" quer dizer. Segurar tambem nao disputa serial — sao
-            # dois comandos no total, um ao prender e outro ao soltar.
-            #
-            # O REPOT e a unica excecao, e por evidencia: com a seta presa a
-            # sessao inteira, 60 SHIFT+<slot> sairam e nenhum slot foi
-            # reabastecido. Nas sessoes em que a seta ia e voltava, o repot
-            # funcionou. O jogo nao aceita a combinacao com uma tecla de
-            # movimento pressionada. Sao ~4s de giro perdidos por repot.
             pode = (getattr(_settings, "cam_rotate", False)
                     and state.active and not state.stop
                     and not state.repotting
                     and _ic is not None
                     and _target_window_focused())
-            if pode and not _cam_held:
+            now = time.monotonic()
+            if not pode:
+                if _cam_held:
+                    _cam_release()
+                    _log("[CAM] giro solto")
+                hold_until = 0.0
+                pause_until = 0.0
+                time.sleep(_CAM_POLL)
+                continue
+
+            if _cam_held and now >= hold_until:
+                _cam_release()
+                pause_dur = random.uniform(1.43, 4.87)
+                pause_until = now + pause_dur
+                if random.random() < 0.22 and _can_tick() and not state.hp_critical:
+                    time.sleep(random.uniform(0.08, 0.22))
+                    try:
+                        _ic.key_down('left')
+                        time.sleep(random.uniform(0.18, 0.52))
+                    finally:
+                        try:
+                            _ic.key_up('left')
+                        except Exception:
+                            pass
+            elif not _cam_held and now >= pause_until:
                 try:
                     _ic.key_down('right')
                     _cam_held = True
-                    _log("[CAM] giro ligado (seta direita presa)")
+                    hold_until = now + random.uniform(4.23, 17.84)
                 except Exception:
                     pass
-            elif not pode and _cam_held:
-                _cam_release()
-                _log("[CAM] giro solto")
             time.sleep(_CAM_POLL)
     finally:
         _cam_release()
+
+
+_SESSION_PAUSE_BANDS = tuple(
+    (round(3.15 + i * 2.15, 2), round(3.15 + (i + 1) * 2.15, 2))
+    for i in range(32)
+)
+
+
+def _mouse_session_loop() -> None:
+    """Sessoes organicas de movimento do mouse (sem clicar), com pausas em 32
+    faixas de numeros quebrados e queda gradual de desempenho a cada 20m ate
+    completar 2h (7200s), quando o ciclo reseta."""
+    global _combat_last_pos
+    band_hist: list[int] = []
+
+    while not state.stop:
+        stage, speed_mult, pause_mult = _fatigue_profile()
+        avail = [i for i in range(len(_SESSION_PAUSE_BANDS)) if i not in band_hist]
+        if not avail:
+            avail = list(range(len(_SESSION_PAUSE_BANDS)))
+        idx = random.choice(avail)
+        band_hist.append(idx)
+        if len(band_hist) > 12:
+            del band_hist[0]
+        lo, hi = _SESSION_PAUSE_BANDS[idx]
+        wait = random.uniform(lo, hi) * pause_mult
+
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline and not state.stop:
+            time.sleep(0.2)
+        if state.stop:
+            break
+        if not (_can_tick() and state.ready) or state.hp_critical or _ic is None:
+            continue
+
+        # Quantidade de movimentos na sessao cai gradualmente em direcao a 2h
+        max_moves = max(2, 7 - stage)
+        min_moves = 1 if stage >= 3 else 2
+        n_moves = random.randint(min_moves, max_moves)
+        dims = _viewport_dims()
+
+        for _ in range(n_moves):
+            if state.stop or not (_can_tick() and state.ready) or state.hp_critical:
+                break
+            with _drift_lock:
+                cur = _cursor_pos()
+                if cur is None:
+                    break
+                if _combat_origin is None or _combat_last_pos is None:
+                    break
+                # Se usuario mexeu manualmente muito longe, nao interfere
+                if max(abs(cur[0] - _combat_last_pos[0]),
+                       abs(cur[1] - _combat_last_pos[1])) > 120:
+                    break
+
+                r_mode = random.random()
+                spot = (_spot_motion_target(dims)
+                        if (dims is not None and r_mode < 0.28) else None)
+                if spot is not None:
+                    tx, ty = spot
+                    dx, dy = tx - cur[0], ty - cur[1]
+                    steps = random.randint(10, 18)
+                    ms = random.uniform(110.0, 260.0)
+                elif r_mode < 0.58:
+                    # Movimento curto
+                    dx = random.choice((-1, 1)) * random.randint(7, 26)
+                    dy = random.choice((-1, 1)) * random.randint(4, 18)
+                    steps = random.randint(6, 11)
+                    ms = random.uniform(55.0, 130.0)
+                elif r_mode < 0.84:
+                    # Movimento medio
+                    dx = random.choice((-1, 1)) * random.randint(28, 78)
+                    dy = random.choice((-1, 1)) * random.randint(16, 48)
+                    steps = random.randint(9, 15)
+                    ms = random.uniform(95.0, 200.0)
+                else:
+                    # Movimento longo pela tela
+                    dx = random.choice((-1, 1)) * random.randint(85, 235)
+                    dy = random.choice((-1, 1)) * random.randint(45, 145)
+                    steps = random.randint(12, 22)
+                    ms = random.uniform(140.0, 310.0)
+
+                if dims is not None:
+                    w, h, ox, oy = dims
+                    tx = max(ox + 20, min(ox + w - 20, cur[0] + dx))
+                    ty = max(oy + 20, min(oy + h - 20, cur[1] + dy))
+                    dx, dy = tx - cur[0], ty - cur[1]
+
+                if dx or dy:
+                    _human_move(_ic, dx, dy, steps=steps, total_ms=ms)
+                    _combat_last_pos = _cursor_pos() or (cur[0] + dx, cur[1] + dy)
+
+            # Pausa irregular dentro da sessao (escala com cansaco)
+            gap = random.uniform(0.23, 1.78) * speed_mult
+            end_gap = time.monotonic() + gap
+            while time.monotonic() < end_gap and not state.stop:
+                if not state.active or state.hp_critical or state.syncing:
+                    break
+                time.sleep(0.05)
+
+        # Ao fim da sessao, se afastou muito da ancora (>135px), volta pra perto
+        # com mutacao (fora da Safe Zone) para manter o combate na zona certa.
+        if not state.stop and _can_tick() and not state.hp_critical:
+            with _drift_lock:
+                cur = _cursor_pos()
+                if cur is not None and _combat_origin is not None:
+                    bx, by = _combat_origin
+                    if max(abs(cur[0] - bx), abs(cur[1] - by)) > 135:
+                        for _ in range(10):
+                            nx = bx + random.choice((-1, 1)) * random.randint(6, 24)
+                            ny = by + random.choice((-1, 1)) * random.randint(4, 18)
+                            if not _in_safe_zone(nx, ny, dims):
+                                _move_cursor_to(_ic, nx, ny)
+                                _combat_last_pos = _cursor_pos() or (nx, ny)
+                                break
 
 
 def _habit_wait(secs: float) -> bool:
@@ -4268,8 +4542,9 @@ def main() -> None:
     # threading.Thread(target=_soul_loop,       daemon=True, name=_tname()).start()
     threading.Thread(target=_aux_loop,        daemon=True, name=_tname()).start()
     threading.Thread(target=_buff_monitor,    daemon=True, name=_tname()).start()
-    threading.Thread(target=_camera_loop,     daemon=True, name=_tname()).start()
-    threading.Thread(target=_habit_loop,      daemon=True, name=_tname()).start()
+    threading.Thread(target=_camera_loop,        daemon=True, name=_tname()).start()
+    threading.Thread(target=_mouse_session_loop, daemon=True, name=_tname()).start()
+    threading.Thread(target=_habit_loop,         daemon=True, name=_tname()).start()
     threading.Thread(target=_watchdog_loop,   daemon=True, name=_tname()).start()
 
     _log("[SVC] hotkeys register (RegisterHotKey)")
