@@ -3034,7 +3034,7 @@ def _probe_loop() -> None:
     try:
         last_pot          = {'1': 0.0, '2': 0.0, '3': 0.0}  # debounce por slot
         pot_jit           = {
-            '1': random.randint(-5, 5),
+            '1': 0,
             '2': random.randint(-10, 10),
             '3': random.randint(-10, 10),
         }
@@ -3313,9 +3313,8 @@ def _probe_loop() -> None:
                             pot_lock_until[key] = time.monotonic() + 5.0
                             pot_streak[key] = 0
                             _log(f"[POT] {label} pausa 5s (2x seguidas)")
-                    # Sorteia novo limiar movel (+-5% no HP, +-10% em SP/MP)
-                    lim = 5 if key == '1' else 10
-                    pot_jit[key] = random.randint(-lim, lim)
+                    # HP usa limiar fixo da HUD; SP/MP usam limiar movel (+-10%)
+                    pot_jit[key] = 0 if key == '1' else random.randint(-10, 10)
                     critical = pct <= max(1, thr // 2)
                     tag = "CRIT" if critical else "FIRED"
                     _log(f"[POT] {label} {tag} pct={pct}% thr={thr}% next_jit={pot_jit[key]:+d}% react={react*1000:.0f}ms")
@@ -3471,16 +3470,46 @@ def _soul_loop() -> None:
         _log(f"[ERR] soul_loop: {traceback.format_exc()}")
 
 
+_AUX_BANDS = tuple((i * 0.015, (i + 1) * 0.015) for i in range(20))
+
+
+def _next_aux_cd(cd: float, key: str, hist: dict[str, list[int]]) -> float:
+    """Sorteia CD com ate +30% de atraso em 20 faixas, sem repetir as ultimas
+    10 faixas usadas pela skill e priorizando segundos quebrados."""
+    recent = hist[key]
+    avail = [i for i in range(len(_AUX_BANDS)) if i not in recent]
+    if not avail:
+        avail = list(range(len(_AUX_BANDS)))
+    idx = random.choice(avail)
+    recent.append(idx)
+    if len(recent) > 10:
+        del recent[0]
+
+    lo_p, hi_p = _AUX_BANDS[idx]
+    frac = random.uniform(lo_p, hi_p)
+    total = cd * (1.0 + frac)
+    # Evita numeros redondos (ex: 15.00s, 16.00s) -> prioriza quebrados
+    if abs(total - round(total)) < 0.08:
+        nudge = random.uniform(0.11, 0.37)
+        if total + nudge <= cd * 1.30:
+            total += nudge
+        else:
+            total = max(cd + 0.11, total - nudge)
+    return max(cd, min(cd * 1.30, total))
+
+
 def _aux_loop() -> None:
     """Skills com cooldown configuravel via HUD.
 
     Logica:
       - F1 e a skill principal/spam. _idle_tick ja faz o right-click de combate.
-      - F2/F3/F4: cada uma com CD proprio (settings). Quando o CD expira,
-        dispara em ordem de prioridade (F2 > F3 > F4) — apenas UMA por ciclo.
+      - F2/F3/F4: cada uma com CD proprio + atraso randomico de ate +30% em
+        20 faixas (sem repetir as ultimas 10 faixas). Ordem sorteada quando
+        mais de uma estiver pronta.
       - Apos disparar F2/F3/F4, pressiona F1 pra retornar ao stance principal.
     """
     next_ready = {'f2': 0.0, 'f3': 0.0, 'f4': 0.0}
+    band_hist: dict[str, list[int]] = {'f2': [], 'f3': [], 'f4': []}
 
     while not state.stop:
         if not _can_tick() or not state.ready:
@@ -3493,7 +3522,9 @@ def _aux_loop() -> None:
 
         now = time.monotonic()
         fired = None
-        for key in ('f2', 'f3', 'f4'):
+        keys = ['f2', 'f3', 'f4']
+        random.shuffle(keys)
+        for key in keys:
             if not getattr(_settings, f"skill_{key}"):
                 continue
             if now < next_ready[key]:
@@ -3521,11 +3552,9 @@ def _aux_loop() -> None:
                 _ic.send_key('f1', hold_sec=_human_hold())
 
             cd = float(getattr(_settings, f"skill_{key}_cd"))
-            # Jitter gaussiano proporcional ao CD: ~10% do CD (piso 100ms, teto 2s)
-            jit_base = max(0.10, min(2.0, cd * 0.10))
-            jit = max(0.05, random.gauss(jit_base, jit_base * 0.4))
-            next_ready[key] = now + cd + jit
-            _log(f"[AUX] fired {key.upper()} -> F1 | cd={cd:.1f}s next +{cd + jit:.2f}s")
+            total_cd = _next_aux_cd(cd, key, band_hist)
+            next_ready[key] = now + total_cd
+            _log(f"[AUX] fired {key.upper()} -> F1 | cd={cd:.1f}s next +{total_cd:.2f}s")
             fired = key
             break
 
