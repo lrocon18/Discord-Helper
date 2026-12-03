@@ -433,9 +433,9 @@ class HUD:
         cmb_ac.bind("<<ComboboxSelected>>", lambda e: self._mark_dirty())
         self._tk_vars["autoclick_secs"] = v_ac
 
-        # Safe Zone (area tracejada onde o mouse pode passar mas nunca clicar)
+        # Reaction Zone (80% dos movimentos e cliques ocorrem dentro desta area)
         tk.Frame(frame, bg="#2a2a2a", height=1).pack(fill="x", pady=(8, 6))
-        tk.Label(frame, text="Safe Zone (mouse passa, mas NAO clica):",
+        tk.Label(frame, text="Reaction Zone (80% das acoes ocorrem aqui):",
                  bg=_BG, fg=_FG, font=("Segoe UI", 9)).pack(anchor="w")
         self._sz_lbl = tk.Label(frame, text="", bg=_BG, fg=_MUTED,
                                 font=("Segoe UI", 8))
@@ -443,7 +443,7 @@ class HUD:
         sz_row = tk.Frame(frame, bg=_BG)
         sz_row.pack(fill="x")
         tk.Button(
-            sz_row, text="Tracejar Safe Zone", command=self._open_safe_zone_mapper,
+            sz_row, text="Tracejar Reaction Zone", command=self._open_safe_zone_mapper,
             bg=_PANEL, fg=_FG, activebackground=_ACTIVE, activeforeground="white",
             bd=0, padx=10, pady=4, font=("Segoe UI", 8, "bold"), cursor="hand2",
         ).pack(side="left")
@@ -859,14 +859,14 @@ class HUD:
             return
         on = bool(getattr(self._working, "safe_zone_on", False))
         if not on:
-            self._sz_lbl.config(text="Nao definida (clica em qualquer area)", fg=_MUTED)
+            self._sz_lbl.config(text="Nao definida (age livremente na tela)", fg=_MUTED)
         else:
             x1 = getattr(self._working, "safe_zone_x1", 0.0) * 100
             y1 = getattr(self._working, "safe_zone_y1", 0.0) * 100
             x2 = getattr(self._working, "safe_zone_x2", 0.0) * 100
             y2 = getattr(self._working, "safe_zone_y2", 0.0) * 100
             self._sz_lbl.config(
-                text=f"Ativa: ({x1:.0f}%,{y1:.0f}%) -> ({x2:.0f}%,{y2:.0f}%)",
+                text=f"Reaction Zone: ({x1:.0f}%,{y1:.0f}%) -> ({x2:.0f}%,{y2:.0f}%)",
                 fg=_SUCCESS)
 
     def _clear_safe_zone(self):
@@ -912,7 +912,7 @@ class HUD:
         cv.pack(fill="both", expand=True)
         cv.create_text(
             w // 2, 28,
-            text="Arraste para tracejar a Safe Zone (sem clique) | ESC ou botao direito cancela",
+            text="Arraste para tracejar a Reaction Zone (80% das acoes aqui) | ESC ou botao direito cancela",
             fill="white", font=("Segoe UI", 11, "bold"),
         )
         if bool(getattr(self._working, "safe_zone_on", False)):
@@ -937,7 +937,7 @@ class HUD:
             if drag["rect"] is not None:
                 cv.delete(drag["rect"])
             drag["rect"] = cv.create_rectangle(
-                e.x, e.y, e.x, e.y, outline="#ef4444", width=2, dash=(6, 4)
+                e.x, e.y, e.x, e.y, outline="#22c55e", width=2, dash=(6, 4)
             )
 
         def _move(e):

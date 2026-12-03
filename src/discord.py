@@ -1167,60 +1167,52 @@ def _viewport_dims() -> tuple[int, int, int, int] | None:
     return _query_viewport(hwnd) if hwnd else None
 
 
-def _in_safe_zone(x: int, y: int, dims=None) -> bool:
-    """Retorna True se (x, y) estiver dentro da Safe Zone tracejada."""
+def _reaction_rect(dims=None) -> tuple[int, int, int, int] | None:
+    """Retorna (x1, y1, x2, y2) em pixels da Reaction Zone se ativa, ou None."""
     if not getattr(_settings, "safe_zone_on", False):
-        return False
+        return None
     if dims is None:
         dims = _viewport_dims()
     if dims is None:
-        return False
+        return None
     w, h, ox, oy = dims
-    x1 = ox + int(getattr(_settings, "safe_zone_x1", 0.0) * w) - 4
-    y1 = oy + int(getattr(_settings, "safe_zone_y1", 0.0) * h) - 4
-    x2 = ox + int(getattr(_settings, "safe_zone_x2", 0.0) * w) + 4
-    y2 = oy + int(getattr(_settings, "safe_zone_y2", 0.0) * h) + 4
-    return x1 <= x <= x2 and y1 <= y <= y2
+    x1 = max(ox + 8, ox + int(getattr(_settings, "safe_zone_x1", 0.0) * w))
+    y1 = max(oy + 8, oy + int(getattr(_settings, "safe_zone_y1", 0.0) * h))
+    x2 = min(ox + w - 8, ox + int(getattr(_settings, "safe_zone_x2", 0.0) * w))
+    y2 = min(oy + h - 8, oy + int(getattr(_settings, "safe_zone_y2", 0.0) * h))
+    if (x2 - x1) < 10 or (y2 - y1) < 10:
+        return None
+    return (x1, y1, x2, y2)
 
 
-def _ensure_outside_safe_zone(ic) -> bool:
-    """Garante que o cursor NAO clique dentro da Safe Zone.
-
-    Se estiver dentro, move suavemente para fora (ancora ou borda mais proxima).
-    Retorna False se continuar dentro (aborta o clique com seguranca).
-    """
-    if not getattr(_settings, "safe_zone_on", False):
-        return True
-    dims = _viewport_dims()
-    if dims is None:
-        return True
-    cur = _cursor_pos()
-    if cur is None:
+def _in_reaction_zone(x: int, y: int, rect: tuple[int, int, int, int] | None) -> bool:
+    if rect is None:
         return False
-    if not _in_safe_zone(cur[0], cur[1], dims):
-        return True
+    return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
 
-    if _combat_anchor is not None and not _in_safe_zone(_combat_anchor[0], _combat_anchor[1], dims):
-        _move_cursor_to(ic, _combat_anchor[0], _combat_anchor[1])
-        cur = _cursor_pos()
-        if cur is not None and not _in_safe_zone(cur[0], cur[1], dims):
-            return True
 
-    w, h, ox, oy = dims
-    x1 = ox + int(getattr(_settings, "safe_zone_x1", 0.0) * w) - 12
-    y1 = oy + int(getattr(_settings, "safe_zone_y1", 0.0) * h) - 12
-    x2 = ox + int(getattr(_settings, "safe_zone_x2", 0.0) * w) + 12
-    y2 = oy + int(getattr(_settings, "safe_zone_y2", 0.0) * h) + 12
-    cands = [
-        (max(ox + 10, x1), cur[1]),
-        (min(ox + w - 10, x2), cur[1]),
-        (cur[0], max(oy + 10, y1)),
-        (cur[0], min(oy + h - 10, y2)),
-    ]
-    tx, ty = min(cands, key=lambda p: (p[0] - cur[0]) ** 2 + (p[1] - cur[1]) ** 2)
-    _move_cursor_to(ic, tx, ty)
-    cur = _cursor_pos()
-    return cur is not None and not _in_safe_zone(cur[0], cur[1], dims)
+def _pick_reaction_point(rect: tuple[int, int, int, int],
+                         cur: tuple[int, int] | None = None,
+                         hist: list[tuple[int, int]] | None = None) -> tuple[int, int]:
+    """Sorteia um ponto dentro da Reaction Zone evitando repetir locais recentes."""
+    x1, y1, x2, y2 = rect
+    best = (random.randint(x1, x2), random.randint(y1, y2))
+    best_score = -1.0
+    for _ in range(24):
+        px = random.randint(x1, x2)
+        py = random.randint(y1, y2)
+        if cur is not None and ((px - cur[0]) ** 2 + (py - cur[1]) ** 2) ** 0.5 < 8.0:
+            continue
+        if hist:
+            d_hist = min(((px - hx) ** 2 + (py - hy) ** 2) ** 0.5 for hx, hy in hist)
+        else:
+            d_hist = 999.0
+        if d_hist >= 18.0:
+            return (px, py)
+        if d_hist > best_score:
+            best_score = d_hist
+            best = (px, py)
+    return best
 
 
 def _spot_motion_target(dims) -> tuple[int, int] | None:
@@ -1267,8 +1259,6 @@ def _spot_motion_target(dims) -> tuple[int, int] | None:
             x1 = min(rw, (c + 1) * cw_cell)
             cx_abs = rx + (x0 + x1) // 2
             cy_abs = ry + (y0 + y1) // 2
-            if _in_safe_zone(cx_abs, cy_abs, dims):
-                continue
             diff = 0
             cnt = 0
             for py in range(y0, y1, step):
@@ -1291,17 +1281,14 @@ def _spot_motion_target(dims) -> tuple[int, int] | None:
     _, tx, ty = random.choice(top)
     tx += random.randint(-22, 22)
     ty += random.randint(-16, 16)
-    if _in_safe_zone(tx, ty, dims):
-        return None
     return (max(ox + 20, min(ox + w - 20, tx)),
             max(oy + 20, min(oy + h - 20, ty)))
 
 
 def _move_before_combat_click(ic) -> None:
     """Verifica a posicao atual do mouse, realiza movimentos irregulares
-    (incluindo trajetos longos pela tela em ~32% dos ciclos) e evita clicar
-    dentro da Safe Zone, retornando com mutacao de +-2..6px (nunca no mesmo
-    pixel exato) apos alguns ciclos.
+    (concentrando 80% das acoes/cliques na Reaction Zone quando definida)
+    e retorna com mutacao apos 10-20 movimentos.
     """
     global _combat_origin, _combat_anchor, _combat_last_pos, _combat_clicks_left, _combat_history
     if ic is None:
@@ -1310,20 +1297,47 @@ def _move_before_combat_click(ic) -> None:
     if cur is None:
         return
     dims = _viewport_dims()
+    rect = _reaction_rect(dims)
 
     with _drift_lock:
-        # Primeira vez ou usuario moveu o mouse manualmente (>90px fora de trajeto): nova ancora
         if (_combat_origin is None or _combat_anchor is None or _combat_last_pos is None
                 or max(abs(cur[0] - _combat_last_pos[0]),
-                       abs(cur[1] - _combat_last_pos[1])) > 90):
+                       abs(cur[1] - _combat_last_pos[1])) > 120):
             _combat_origin = cur
             _combat_anchor = cur
             _combat_last_pos = cur
             _combat_clicks_left = random.randint(10, 20)
             _combat_history.clear()
 
-        # Fim do ciclo (10-20 movimentos): retorna perto da ancora com mutacao (+-4..10px),
-        # nunca caindo no mesmo pixel exato, dentro de +-25px de _combat_origin
+        # Se Reaction Zone esta ativa: 80% das movimentacoes e cliques ocorrem dentro dela
+        if rect is not None and random.random() < 0.80:
+            spot = _spot_motion_target(dims) if random.random() < 0.40 else None
+            if spot is not None and _in_reaction_zone(spot[0], spot[1], rect):
+                tx, ty = spot
+            else:
+                tx, ty = _pick_reaction_point(rect, cur=cur, hist=_combat_history)
+            _combat_history.append((tx, ty))
+            if len(_combat_history) > 24:
+                del _combat_history[0]
+            dx, dy = tx - cur[0], ty - cur[1]
+            if dx == 0 and dy == 0:
+                dx = random.choice((-1, 1)) * random.randint(4, 12)
+            _human_move(ic, dx, dy,
+                        steps=random.randint(8, 16),
+                        total_ms=random.uniform(75.0, 190.0))
+            cur = _cursor_pos() or (tx, ty)
+            # Maior intensidade dentro da Reaction Zone (~28% faz um 2o ajuste rapido)
+            if random.random() < 0.28:
+                tx2, ty2 = _pick_reaction_point(rect, cur=cur, hist=_combat_history)
+                _human_move(ic, tx2 - cur[0], ty2 - cur[1],
+                            steps=random.randint(5, 10),
+                            total_ms=random.uniform(45.0, 110.0))
+                cur = _cursor_pos() or (tx2, ty2)
+            _sleep_human(0.025, 0.085)
+            _combat_last_pos = cur
+            _combat_clicks_left -= 1
+            return
+
         if _combat_clicks_left <= 0:
             bx, by = _combat_origin
             ax, ay = _combat_anchor
@@ -1332,7 +1346,7 @@ def _move_before_combat_click(ic) -> None:
                 jy = random.choice((-1, 1)) * random.randint(3, 8)
                 nx = max(bx - 25, min(bx + 25, ax + jx))
                 ny = max(by - 25, min(by + 25, ay + jy))
-                if (nx, ny) != (ax, ay) and not _in_safe_zone(nx, ny, dims):
+                if (nx, ny) != (ax, ay):
                     ax, ay = nx, ny
                     break
             _combat_anchor = (ax, ay)
@@ -1343,8 +1357,7 @@ def _move_before_combat_click(ic) -> None:
 
         ax, ay = _combat_anchor
 
-        # Em ~38% dos ciclos, tenta guiar o clique para onde ha movimento real
-        # de mob na faixa +-1/3 (ou faz um trajeto longo irregular pela tela).
+        # Em ~38% dos ciclos livres, guia para mob na faixa +-1/3 ou trajeto longo
         if dims is not None and random.random() < 0.38:
             w, h, ox, oy = dims
             spot = _spot_motion_target(dims) if random.random() < 0.65 else None
@@ -1360,7 +1373,6 @@ def _move_before_combat_click(ic) -> None:
                         total_ms=random.uniform(130.0, 290.0))
             _sleep_human(0.05, 0.16)
             cur = _cursor_pos() or (lx, ly)
-            # Se guiou para um mob detectado ou esta no modo "so mover", clica/encerra aqui
             if spot is not None or not getattr(_settings, "autoclick_enabled", True):
                 _combat_last_pos = cur
                 _combat_clicks_left -= 1
@@ -1369,8 +1381,6 @@ def _move_before_combat_click(ic) -> None:
         cur_ox = cur[0] - ax
         cur_oy = cur[1] - ay
 
-        # Sorteia offset novo com distancia inconstante (pouco, medio ou muito)
-        # sempre fora da Safe Zone.
         best = None
         best_score = -1.0
         for _ in range(28):
@@ -1385,8 +1395,6 @@ def _move_before_combat_click(ic) -> None:
             else:
                 ox_off = side * random.randint(50, 115)
                 oy_off = random.randint(-45, 45)
-            if _in_safe_zone(ax + ox_off, ay + oy_off, dims):
-                continue
             d_cur = ((ox_off - cur_ox) ** 2 + (oy_off - cur_oy) ** 2) ** 0.5
             if d_cur < 3.0:
                 continue
@@ -1511,8 +1519,6 @@ def _confirma_principal(ic) -> None:
         return
 
     _move_before_combat_click(ic)
-    if not _ensure_outside_safe_zone(ic):
-        return
 
     # Pesos base: no modo "humanizado" (autoclick_secs == 0), mescla tambem
     # ciclos de APENAS mover o mouse sem dar nenhum clique ("noclick").
@@ -3855,8 +3861,11 @@ def _mouse_session_loop() -> None:
         # Quantidade de movimentos na sessao cai gradualmente em direcao a 2h
         max_moves = max(2, 7 - stage)
         min_moves = 1 if stage >= 3 else 2
-        n_moves = random.randint(min_moves, max_moves)
         dims = _viewport_dims()
+        rect = _reaction_rect(dims)
+        if rect is not None:
+            max_moves += 2
+        n_moves = random.randint(min_moves, max_moves)
 
         for _ in range(n_moves):
             if state.stop or not (_can_tick() and state.ready) or state.hp_critical:
@@ -3869,41 +3878,45 @@ def _mouse_session_loop() -> None:
                     break
                 # Se usuario mexeu manualmente muito longe, nao interfere
                 if max(abs(cur[0] - _combat_last_pos[0]),
-                       abs(cur[1] - _combat_last_pos[1])) > 120:
+                       abs(cur[1] - _combat_last_pos[1])) > 140:
                     break
 
-                r_mode = random.random()
-                spot = (_spot_motion_target(dims)
-                        if (dims is not None and r_mode < 0.28) else None)
-                if spot is not None:
-                    tx, ty = spot
+                # 80% das movimentacoes dentro da Reaction Zone quando definida
+                if rect is not None and random.random() < 0.80:
+                    tx, ty = _pick_reaction_point(rect, cur=cur)
                     dx, dy = tx - cur[0], ty - cur[1]
-                    steps = random.randint(10, 18)
-                    ms = random.uniform(110.0, 260.0)
-                elif r_mode < 0.58:
-                    # Movimento curto
-                    dx = random.choice((-1, 1)) * random.randint(7, 26)
-                    dy = random.choice((-1, 1)) * random.randint(4, 18)
-                    steps = random.randint(6, 11)
-                    ms = random.uniform(55.0, 130.0)
-                elif r_mode < 0.84:
-                    # Movimento medio
-                    dx = random.choice((-1, 1)) * random.randint(28, 78)
-                    dy = random.choice((-1, 1)) * random.randint(16, 48)
-                    steps = random.randint(9, 15)
-                    ms = random.uniform(95.0, 200.0)
+                    steps = random.randint(8, 16)
+                    ms = random.uniform(75.0, 195.0)
                 else:
-                    # Movimento longo pela tela
-                    dx = random.choice((-1, 1)) * random.randint(85, 235)
-                    dy = random.choice((-1, 1)) * random.randint(45, 145)
-                    steps = random.randint(12, 22)
-                    ms = random.uniform(140.0, 310.0)
+                    r_mode = random.random()
+                    spot = (_spot_motion_target(dims)
+                            if (dims is not None and r_mode < 0.28) else None)
+                    if spot is not None:
+                        tx, ty = spot
+                        dx, dy = tx - cur[0], ty - cur[1]
+                        steps = random.randint(10, 18)
+                        ms = random.uniform(110.0, 260.0)
+                    elif r_mode < 0.58:
+                        dx = random.choice((-1, 1)) * random.randint(7, 26)
+                        dy = random.choice((-1, 1)) * random.randint(4, 18)
+                        steps = random.randint(6, 11)
+                        ms = random.uniform(55.0, 130.0)
+                    elif r_mode < 0.84:
+                        dx = random.choice((-1, 1)) * random.randint(28, 78)
+                        dy = random.choice((-1, 1)) * random.randint(16, 48)
+                        steps = random.randint(9, 15)
+                        ms = random.uniform(95.0, 200.0)
+                    else:
+                        dx = random.choice((-1, 1)) * random.randint(85, 235)
+                        dy = random.choice((-1, 1)) * random.randint(45, 145)
+                        steps = random.randint(12, 22)
+                        ms = random.uniform(140.0, 310.0)
 
-                if dims is not None:
-                    w, h, ox, oy = dims
-                    tx = max(ox + 20, min(ox + w - 20, cur[0] + dx))
-                    ty = max(oy + 20, min(oy + h - 20, cur[1] + dy))
-                    dx, dy = tx - cur[0], ty - cur[1]
+                    if dims is not None:
+                        w, h, ox, oy = dims
+                        tx = max(ox + 20, min(ox + w - 20, cur[0] + dx))
+                        ty = max(oy + 20, min(oy + h - 20, cur[1] + dy))
+                        dx, dy = tx - cur[0], ty - cur[1]
 
                 if dx or dy:
                     _human_move(_ic, dx, dy, steps=steps, total_ms=ms)
@@ -3918,20 +3931,21 @@ def _mouse_session_loop() -> None:
                 time.sleep(0.05)
 
         # Ao fim da sessao, se afastou muito da ancora (>135px), volta pra perto
-        # com mutacao (fora da Safe Zone) para manter o combate na zona certa.
         if not state.stop and _can_tick() and not state.hp_critical:
             with _drift_lock:
                 cur = _cursor_pos()
-                if cur is not None and _combat_origin is not None:
+                if rect is not None and cur is not None and not _in_reaction_zone(cur[0], cur[1], rect):
+                    if random.random() < 0.80:
+                        nx, ny = _pick_reaction_point(rect, cur=cur)
+                        _move_cursor_to(_ic, nx, ny)
+                        _combat_last_pos = _cursor_pos() or (nx, ny)
+                elif cur is not None and _combat_origin is not None:
                     bx, by = _combat_origin
                     if max(abs(cur[0] - bx), abs(cur[1] - by)) > 135:
-                        for _ in range(10):
-                            nx = bx + random.choice((-1, 1)) * random.randint(6, 24)
-                            ny = by + random.choice((-1, 1)) * random.randint(4, 18)
-                            if not _in_safe_zone(nx, ny, dims):
-                                _move_cursor_to(_ic, nx, ny)
-                                _combat_last_pos = _cursor_pos() or (nx, ny)
-                                break
+                        nx = bx + random.choice((-1, 1)) * random.randint(6, 24)
+                        ny = by + random.choice((-1, 1)) * random.randint(4, 18)
+                        _move_cursor_to(_ic, nx, ny)
+                        _combat_last_pos = _cursor_pos() or (nx, ny)
 
 
 def _habit_wait(secs: float) -> bool:
