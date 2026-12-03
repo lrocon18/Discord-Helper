@@ -3701,8 +3701,13 @@ def _aux_loop() -> None:
                 n = _spam_key(_ic, key, janela, abortar=lambda: state.hp_critical)
                 _log(f"[AUX] {key.upper()} janela {janela:.2f}s — {n} teclas")
             else:
-                n = _spam_right_click(_ic, janela, abortar=lambda: state.hp_critical)
-                _log(f"[AUX] {key.upper()} janela {janela:.2f}s — {n} rclicks")
+                # Sem clique de mouse ao trocar para F2/F3/F4 — apenas aguarda a janela de cast
+                fim_j = time.monotonic() + janela
+                while time.monotonic() < fim_j and not state.stop:
+                    if state.hp_critical or not state.active:
+                        break
+                    time.sleep(0.05)
+                _log(f"[AUX] {key.upper()} janela {janela:.2f}s (sem clique)")
             if _settings.skill_f1:
                 _ic.send_key('f1', hold_sec=_human_hold())
 
