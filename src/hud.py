@@ -70,6 +70,7 @@ class HUD:
         get_idle_eta: Callable[[], float] = None,
         get_viewport: Callable[[], tuple] = None,
         get_organic_pause: Callable[[], bool] = None,
+        get_net_status: Callable[[], tuple] = None,
         war_bars_opt: bool = False,
     ):
         self._runtime    = settings
@@ -85,6 +86,7 @@ class HUD:
         self._get_idle   = get_idle_eta
         self._get_vp     = get_viewport
         self._get_org    = get_organic_pause
+        self._get_net    = get_net_status
         self._resolutions = resolutions or []
         self._get_res     = get_resolution
         self._capture     = capture_ratio
@@ -119,6 +121,9 @@ class HUD:
         self._cur_tab    = "COMBATE"
         self._dirty      = False
         self._status_lbl = None
+        self._net_lbl    = None
+        self._last_net_state = None
+        self._mini_net_lbl = None
         self._editing_lbl = None
         self._dirty_lbl  = None
         self._save_btn   = None
@@ -256,6 +261,11 @@ class HUD:
             st_frame, text="—", bg=_BG, fg=_MUTED,
             font=("Segoe UI", 10, "bold"))
         self._status_lbl.pack()
+        if self._get_net is not None:
+            self._net_lbl = tk.Label(
+                st_frame, text="TCP: INICIANDO...", bg=_BG, fg=_MUTED,
+                font=("Consolas", 8, "bold"))
+            self._net_lbl.pack(pady=(2, 0))
 
         # ── tabs ──
         tabs_bar = tk.Frame(self.win, bg=_PANEL)
@@ -838,6 +848,35 @@ class HUD:
         else:
             self._status_lbl.config(text="○ Desativado", fg=_DANGER)
 
+    def _update_net_status(self):
+        if self._get_net is None:
+            return
+        try:
+            lvl, txt = self._get_net()
+        except Exception:
+            return
+        state = (lvl, txt)
+        if self._last_net_state == state:
+            return
+        self._last_net_state = state
+        fg_cfg = {"ok": _SUCCESS, "wait": "#d97706", "warn": _DANGER, "err": _DANGER}.get(lvl, _MUTED)
+        if self._net_lbl is not None and self.win is not None:
+            try:
+                self._net_lbl.config(text=txt, fg=fg_cfg)
+            except Exception:
+                pass
+        if self._mini_net_lbl is not None and self._mini is not None:
+            try:
+                badge_bg = self._mini.cget("bg")
+                bg = _DANGER if lvl in ("warn", "err") else badge_bg
+                fg = "white" if lvl in ("ok", "warn", "err") else "#fef3c7"
+                self._mini_net_lbl.config(text=txt, bg=bg, fg=fg)
+                if not self._mini_net_lbl.winfo_ismapped():
+                    self._mini_net_lbl.pack(padx=8, pady=(0, 4))
+                self._place_mini()
+            except Exception:
+                pass
+
     def _reload_vars_from_working(self):
         for field, var in self._tk_vars.items():
             val = getattr(self._working, field, None)
@@ -1087,17 +1126,21 @@ class HUD:
                            font=("Consolas", 8))
             rep = tk.Label(m, text="", bg=_SUCCESS, fg="white",
                            font=("Consolas", 8))
+            net = tk.Label(m, text="", bg=_SUCCESS, fg="white",
+                           font=("Consolas", 8, "bold"))
             self._mini = m
             self._mini_lbl = lbl
             self._idle_lbl = idle
             self._eta_lbl = eta
             self._rep_lbl = rep
+            self._mini_net_lbl = net
         except Exception:
             self._mini = None
             self._mini_lbl = None
             self._idle_lbl = None
             self._eta_lbl = None
             self._rep_lbl = None
+            self._mini_net_lbl = None
 
     def _place_mini(self):
         """Reancora o badge no canto superior direito. Precisa rodar sempre que a
@@ -1139,6 +1182,10 @@ class HUD:
             for sub in (self._idle_lbl, self._eta_lbl, self._rep_lbl):
                 if sub is not None:
                     sub.configure(bg=bg)
+            if self._mini_net_lbl is not None and self._last_net_state is not None:
+                lvl, _ = self._last_net_state
+                if lvl not in ("warn", "err"):
+                    self._mini_net_lbl.configure(bg=bg)
         except Exception:
             pass
         self._place_mini()
@@ -1291,6 +1338,7 @@ class HUD:
             self._update_idle(active)
             self._update_eta(active)
             self._update_repot(active)
+        self._update_net_status()
         # Status + poll de resolucao so enquanto a config existe (antes de ligar).
         if self.win is not None:
             self._update_status(active)

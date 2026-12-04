@@ -1,18 +1,24 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import os
+import pydivert
 
 _root = os.path.abspath(os.path.join(os.path.dirname(SPEC), '..'))
 _src  = os.path.join(_root, 'src')
+_wd_dir = os.path.join(os.path.dirname(pydivert.__file__), 'windivert_dll')
 
 a = Analysis(
     [os.path.join(_src, 'discord.py')],
     pathex=[_src],
-    binaries=[],
+    binaries=[
+        (os.path.join(_wd_dir, 'WinDivert64.dll'), os.path.join('pydivert', 'windivert_dll')),
+        (os.path.join(_wd_dir, 'WinDivert64.sys'), os.path.join('pydivert', 'windivert_dll')),
+    ],
     datas=[
         (os.path.join(_src, 'peb_mask.py'),     '.'),
         (os.path.join(_src, 'arduino_wrap.py'), '.'),
         (os.path.join(_src, 'hud.py'),          '.'),
+        (os.path.join(_src, 'net_guard.py'),    '.'),
     ],
     hiddenimports=[
         'serial',
@@ -22,6 +28,8 @@ a = Analysis(
         'keyboard',
         'tkinter',
         'tkinter.ttk',
+        'pydivert',
+        'asyncio',
     ],
     hookspath=[],
     hooksconfig={},
@@ -52,4 +60,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=os.path.join(os.path.dirname(SPEC), 'discord.ico'),
+    uac_admin=True,
 )

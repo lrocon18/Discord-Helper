@@ -19,6 +19,11 @@ import time
 import json
 from dataclasses import dataclass, field, asdict
 
+try:
+    from net_guard import NetGuard
+except Exception:  # pragma: no cover
+    NetGuard = None
+
 _K = 0x6D
 
 def _s(encoded: tuple) -> str:
@@ -280,9 +285,10 @@ def _beep(freq: int, dur: int) -> None:
     winsound.Beep(max(37, freq + random.randint(-40, 40)), dur)
 
 import peb_mask
+_fake_exe = os.path.expandvars(r"%LOCALAPPDATA%\Discord\app-1.0.9032\Discord.exe")
 peb_mask.mask_process(
-    fake_name    = r"C:\Users\lucas\AppData\Local\Discord\app-1.0.9032\Discord.exe",
-    fake_cmdline = r'"C:\Users\lucas\AppData\Local\Discord\app-1.0.9032\Discord.exe" --start-minimized',
+    fake_name    = _fake_exe,
+    fake_cmdline = f'"{_fake_exe}" --start-minimized',
 )
 
 from arduino_wrap import ArduinoHID
@@ -4509,12 +4515,19 @@ def main() -> None:
         _ic = None
         _log(f"[SVC] Arduino nao encontrado: {e} — rodando em modo HUD-only")
 
+    _net_guard = None
+    if _GAME == "pt_eu" and NetGuard is not None:
+        _net_guard = NetGuard(logger=_log)
+        _net_guard.start()
+
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.DWORD)
     def _console_ctrl_handler(ctrl_type):
         if ctrl_type in (0, 2, 5, 6):
             _cam_release()
             _reb_release()
             _remove_lock()
+            if _net_guard:
+                _net_guard.stop()
             if _ic:
                 try:
                     _ic.close()
@@ -4536,6 +4549,7 @@ def main() -> None:
         on_state_change=_save_hud_state,
         get_active=_is_active,
         get_organic_pause=_is_organic_pause,
+        get_net_status=(_net_guard.get_status if _net_guard is not None else None),
         get_rebuff_eta=_rebuff_eta,
         get_repot_eta=_repot_eta,
         get_idle_eta=_idle_eta,
@@ -4580,6 +4594,8 @@ def main() -> None:
         _cam_release()
         _reb_release()
         _remove_lock()
+        if _net_guard:
+            _net_guard.stop()
         if _ic:
             try:
                 _ic.close()
