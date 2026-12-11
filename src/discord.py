@@ -91,6 +91,7 @@ class Settings:
     # Opcoes: 1, 3, 7, 10, 12, 15s ou 0 ("humanizado": ~20-60s).
     autoclick_enabled: bool = True
     autoclick_secs: int = 10
+    skill_ring_guard: bool = True
     # CAMERA — gira a tela pra direita enquanto o bot roda (skills targetaveis)
     cam_rotate: bool = False
     # POT
@@ -589,6 +590,7 @@ _ZC_R = (0.5542, 0.8711, 0.9870)
 _PA_R = (0.5783, 0.9674)
 _PB_R = (0.5981, 0.9661)
 _PC_R = (0.6149, 0.9661)
+_SK_R = None
 # Pocoes dentro do inventario (repot). None = resolucao ainda nao mapeou os
 # passos extras -> repot fica inerte.
 _RA_R: tuple | None = None
@@ -621,7 +623,7 @@ def _apply_resolution_profile(w: int, h: int) -> tuple | None:
     """Seleciona profile pelo settings (se forced != 'auto') ou pelo mais proximo
     de (w, h). Retorna a chave aplicada se mudou; None se nao mudou."""
     global _ZA_R, _ZB_R, _ZC_R, _PA_R, _PB_R, _PC_R, _CUR_PROFILE
-    global _RA_R, _RB_R, _RC_R, _ZMAP_OK
+    global _RA_R, _RB_R, _RC_R, _SK_R, _ZMAP_OK
     if not _RES_PROFILES:
         return None
 
@@ -649,6 +651,7 @@ def _apply_resolution_profile(w: int, h: int) -> tuple | None:
     _PA_R = p['PA']; _PB_R = p['PB']; _PC_R = p['PC']
     # Opcionais — profiles antigos (mapeados antes do repot) nao tem essas chaves.
     _RA_R = p.get('RA'); _RB_R = p.get('RB'); _RC_R = p.get('RC')
+    _SK_R = p.get('SK')
     _CUR_PROFILE = target
     if (_GAME == "wartale" and not _ZMAP_OK
             and getattr(_settings, "war_bars_manual", False)):
@@ -2695,6 +2698,115 @@ def _next_idle_delay(base: float, mood: str) -> float:
     return max(4.6, min(15.2, anchor + frac))
 
 
+_RING_SIZE = 45
+_RING_HALF = _RING_SIZE // 2
+# Offsets (byte_idx) dentro do recorte 45x45 pertencentes ao anel 15.0 <= r <= 22.5
+# extraido do asset real game\images\skills\autoskill.grx_img (43x43, r=16.4..21.4).
+_RING_OFFSETS = tuple(
+    (y * _RING_SIZE + x) * 4
+    for y in range(_RING_SIZE)
+    for x in range(_RING_SIZE)
+    if 225.0 <= (x - _RING_HALF) ** 2 + (y - _RING_HALF) ** 2 <= 506.25
+)
+
+
+def _skill_ring_coords(w: int, h: int, ox: int, oy: int) -> tuple[int, int]:
+    """Retorna (sx, sy) do canto superior esquerdo 45x45 ao redor da skill direita.
+
+    Usa SK calibrado em resolutions.json se existir; caso contrario aplica a
+    formula exata da gamese.dll: x = (w - 800)//2 + 0x196, y = h - 0x39.
+    """
+    if _SK_R is not None:
+        cx, cy = _to_screen(_SK_R[0], _SK_R[1], w, h, ox, oy)
+    else:
+        cx = ox + ((w - 800) // 2) + 0x196 + 21
+        cy = oy + h - 0x39 + 21
+    sx = max(ox, min(ox + w - _RING_SIZE, cx - _RING_HALF))
+    sy = max(oy, min(oy + h - _RING_SIZE, cy - _RING_HALF))
+    return sx, sy
+
+
+def _eval_skill_ring_pair(cap0: bytearray, cap1: bytearray) -> tuple[bool, int, int]:
+    """Compara dois quadros 45x45 no anel r=15..22.5 usando a paleta do autoskill.png."""
+    g0 = g1 = diff = 0
+    for o in _RING_OFFSETS:
+        b0, gg0, r0 = cap0[o], cap0[o + 1], cap0[o + 2]
+        b1, gg1, r1 = cap1[o], cap1[o + 1], cap1[o + 2]
+        is_g0 = (r0 >= 165 and gg0 >= 70 and b0 <= 95 and (r0 - b0) >= 85 and (gg0 - b0) >= 30)
+        is_g1 = (r1 >= 165 and gg1 >= 70 and b1 <= 95 and (r1 - b1) >= 85 and (gg1 - b1) >= 30)
+        if is_g0:
+            g0 += 1
+        if is_g1:
+            g1 += 1
+        if is_g0 != is_g1:
+            diff += 1
+    gold_n = g0 if g0 >= g1 else g1
+    return (gold_n >= 22 and diff >= 12, gold_n, diff)
+
+
+def _skill_ring_active(hdc_src, w: int, h: int, ox: int, oy: int) -> tuple[bool, int, int]:
+    """Detecta se o arco dourado de autoskill.png esta girando ao redor da skill direita."""
+    if w < _RING_SIZE or h < _RING_SIZE:
+        return (False, 0, 0)
+    sx, sy = _skill_ring_coords(w, h, ox, oy)
+    cap0 = _capture_region(hdc_src, sx, sy, _RING_SIZE, _RING_SIZE)
+    if cap0 is None:
+        return (False, 0, 0)
+    time.sleep(0.14)
+    cap1 = _capture_region(hdc_src, sx, sy, _RING_SIZE, _RING_SIZE)
+    if cap1 is None:
+        return (False, 0, 0)
+    return _eval_skill_ring_pair(cap0, cap1)
+
+
+def _skill_ring_loop() -> None:
+    """Monitora o adorno giratorio da skill; se parar, envia SHIFT + Right Click."""
+    stopped_streak = 0
+    last_recover = 0.0
+    while not state.stop:
+        if (
+            _GAME != "pt_eu"
+            or not _can_tick()
+            or not state.ready
+            or not getattr(_settings, "skill_ring_guard", True)
+            or state.syncing
+            or state.hp_critical
+        ):
+            stopped_streak = 0
+            time.sleep(0.25)
+            continue
+
+        dims = _client_dims()
+        if not dims:
+            time.sleep(0.25)
+            continue
+        w, h, ox, oy = dims
+        hdc = user32.GetDC(None)
+        if not hdc:
+            time.sleep(0.25)
+            continue
+        try:
+            spinning, _gn, _dn = _skill_ring_active(hdc, w, h, ox, oy)
+        finally:
+            user32.ReleaseDC(None, hdc)
+
+        if spinning:
+            stopped_streak = 0
+            time.sleep(0.35)
+            continue
+
+        stopped_streak += 1
+        now = time.monotonic()
+        if stopped_streak >= 2 and (now - last_recover) >= 2.2:
+            if _ic and _can_tick() and not state.syncing and not state.hp_critical:
+                _move_before_combat_click(_ic)
+                _shift_right_click(_ic)
+                last_recover = time.monotonic()
+                stopped_streak = 0
+                _log("[RING] adorno parou -> SHIFT+RightClick")
+        time.sleep(0.25)
+
+
 def _idle_tick() -> None:
     # Double-click de manutencao (ou apenas movimento de mouse a cada 10-30s
     # quando `autoclick_enabled` estiver desmarcado na HUD).
@@ -4568,6 +4680,7 @@ def main() -> None:
 
     _log("[SVC] threads start")
     threading.Thread(target=_idle_tick,       daemon=True, name=_tname()).start()
+    threading.Thread(target=_skill_ring_loop, daemon=True, name=_tname()).start()
     threading.Thread(target=_sync_scheduler,  daemon=True, name=_tname()).start()
     threading.Thread(target=_probe_loop,      daemon=True, name=_tname()).start()
     # DESABILITADO p/ analise — scan de Soul off pra medir o pot isolado.

@@ -426,6 +426,16 @@ class HUD:
         ).pack(anchor="w", pady=(0, 4))
         self._tk_vars["autoclick_enabled"] = v_ac_on
 
+        v_ring = tk.BooleanVar(
+            value=bool(getattr(self._working, "skill_ring_guard", True)))
+        tk.Checkbutton(
+            frame, text="auto SHIFT+ClickDir se adorno da skill parar",
+            variable=v_ring, bg=_BG, fg=_FG, selectcolor=_PANEL,
+            activebackground=_BG, activeforeground=_FG,
+            font=("Segoe UI", 9), command=self._mark_dirty,
+        ).pack(anchor="w", pady=(0, 4))
+        self._tk_vars["skill_ring_guard"] = v_ring
+
         tk.Label(frame, text="Double-click (autoclick) a cada:", bg=_BG, fg=_FG,
                  font=("Segoe UI", 9)).pack(anchor="w")
         ac_row = tk.Frame(frame, bg=_BG)
@@ -1403,6 +1413,8 @@ class _MapWizard:
                 self._steps = list(self._STEPS_BARS) + self._steps
         else:
             self._steps = list(self._STEPS)
+        if not getattr(hud, "_war_opt", False):
+            self._steps.append(("Skill direita (autoclick) — mire no CENTRO do icone", "SK"))
         self._step  = 0
         self._pts   = []          # lista de (rx, ry) na ordem dos steps
         self._pending = False     # setado pela thread do keyboard, lido no poll()
