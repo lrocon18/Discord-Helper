@@ -2700,40 +2700,94 @@ def _next_idle_delay(base: float, mood: str) -> float:
 
 _RING_SIZE = 45
 _RING_HALF = _RING_SIZE // 2
-# Offsets (byte_idx) dentro do recorte 45x45 pertencentes ao anel 15.0 <= r <= 22.5
-# extraido do asset real game\images\skills\autoskill.grx_img (43x43, r=16.4..21.4).
+_RING_SNAP_SIZE = 61
+_RING_SNAP_HALF = _RING_SNAP_SIZE // 2
+# Offsets (byte_idx) dentro do recorte 45x45 pertencentes ao anel 16.0 <= r <= 21.0:
+# fica estritamente dentro da borda giratoria de autoskill.grx_img (43x43, r=16.4..21.4),
+# evitando o icone interno (r<=14.5) e a barra laranja adjacente a direita (r>=22.5).
 _RING_OFFSETS = tuple(
     (y * _RING_SIZE + x) * 4
     for y in range(_RING_SIZE)
     for x in range(_RING_SIZE)
-    if 225.0 <= (x - _RING_HALF) ** 2 + (y - _RING_HALF) ** 2 <= 506.25
+    if 256.0 <= (x - _RING_HALF) ** 2 + (y - _RING_HALF) ** 2 <= 441.0
 )
+
+_RING_RIM_DELTAS = tuple(
+    (dx, dy)
+    for dy in range(-16, 17)
+    for dx in range(-16, 17)
+    if 196 <= dx * dx + dy * dy <= 256
+)
+_RING_BEZEL_DELTAS = tuple(
+    (dx, dy)
+    for dy in range(-22, 23, 2)
+    for dx in range(-22, 23, 2)
+    if 272 <= dx * dx + dy * dy <= 462
+)
+_ring_snap_cache: tuple | None = None   # (key, dx_snap, dy_snap, ts)
 
 
 def _skill_ring_coords(w: int, h: int, ox: int, oy: int) -> tuple[int, int]:
-    """Retorna (sx, sy) do canto superior esquerdo 45x45 ao redor da skill direita.
+    """Retorna (cx, cy) nominal em tela do centro da skill direita.
 
     Usa SK calibrado em resolutions.json se existir; caso contrario aplica a
-    formula exata da gamese.dll: x = (w - 800)//2 + 0x196, y = h - 0x39.
+    formula exata da gamese.dll: x = (w - 800)//2 + 0x196 + 21, y = h - 0x39 + 21.
     """
     if _SK_R is not None:
-        cx, cy = _to_screen(_SK_R[0], _SK_R[1], w, h, ox, oy)
-    else:
-        cx = ox + ((w - 800) // 2) + 0x196 + 21
-        cy = oy + h - 0x39 + 21
-    sx = max(ox, min(ox + w - _RING_SIZE, cx - _RING_HALF))
-    sy = max(oy, min(oy + h - _RING_SIZE, cy - _RING_HALF))
-    return sx, sy
+        return _to_screen(_SK_R[0], _SK_R[1], w, h, ox, oy)
+    cx = ox + ((w - 800) // 2) + 0x196 + 21
+    cy = oy + h - 0x39 + 21
+    return cx, cy
+
+
+def _snap_skill_center(hdc_src, cx: int, cy: int, w: int, h: int, ox: int, oy: int) -> tuple[int, int]:
+    """Alinha (cx, cy) em +-8px usando o aro escuro interno (r=14..16) e a borda cinza."""
+    global _ring_snap_cache
+    now = time.monotonic()
+    key = (w, h, ox, oy, _SK_R)
+    if _ring_snap_cache is not None:
+        ck, dx_s, dy_s, ts = _ring_snap_cache
+        if ck == key and (now - ts) < 10.0:
+            return cx + dx_s, cy + dy_s
+
+    sx = max(ox, min(ox + w - _RING_SNAP_SIZE, cx - _RING_SNAP_HALF))
+    sy = max(oy, min(oy + h - _RING_SNAP_SIZE, cy - _RING_SNAP_HALF))
+    cap = _capture_region(hdc_src, sx, sy, _RING_SNAP_SIZE, _RING_SNAP_SIZE)
+    if cap is None:
+        return cx, cy
+
+    best_score = -1
+    best_pt = (cx, cy)
+    for cand_y in range(_RING_SNAP_HALF - 8, _RING_SNAP_HALF + 9):
+        for cand_x in range(_RING_SNAP_HALF - 8, _RING_SNAP_HALF + 9):
+            if cand_x < 22 or cand_x >= _RING_SNAP_SIZE - 22 or cand_y < 22 or cand_y >= _RING_SNAP_SIZE - 22:
+                continue
+            sc = 0
+            for dx, dy in _RING_RIM_DELTAS:
+                o = ((cand_y + dy) * _RING_SNAP_SIZE + (cand_x + dx)) * 4
+                if cap[o] < 90 and cap[o + 1] < 90 and cap[o + 2] < 90:
+                    sc += 2
+            for dx, dy in _RING_BEZEL_DELTAS:
+                o = ((cand_y + dy) * _RING_SNAP_SIZE + (cand_x + dx)) * 4
+                b, g, r = cap[o], cap[o + 1], cap[o + 2]
+                if r > 120 and g > 120 and b > 120 and (max(r, g, b) - min(r, g, b)) < 35:
+                    sc += 1
+            if sc > best_score:
+                best_score = sc
+                best_pt = (sx + cand_x, sy + cand_y)
+
+    _ring_snap_cache = (key, best_pt[0] - cx, best_pt[1] - cy, now)
+    return best_pt
 
 
 def _eval_skill_ring_pair(cap0: bytearray, cap1: bytearray) -> tuple[bool, int, int]:
-    """Compara dois quadros 45x45 no anel r=15..22.5 usando a paleta do autoskill.png."""
+    """Compara dois quadros 45x45 no anel r=16..21 usando a paleta real observada."""
     g0 = g1 = diff = 0
     for o in _RING_OFFSETS:
         b0, gg0, r0 = cap0[o], cap0[o + 1], cap0[o + 2]
         b1, gg1, r1 = cap1[o], cap1[o + 1], cap1[o + 2]
-        is_g0 = (r0 >= 165 and gg0 >= 70 and b0 <= 95 and (r0 - b0) >= 85 and (gg0 - b0) >= 30)
-        is_g1 = (r1 >= 165 and gg1 >= 70 and b1 <= 95 and (r1 - b1) >= 85 and (gg1 - b1) >= 30)
+        is_g0 = (r0 >= 135 and gg0 >= 55 and b0 <= 95 and (r0 - b0) >= 75 and (gg0 - b0) >= 20)
+        is_g1 = (r1 >= 135 and gg1 >= 55 and b1 <= 95 and (r1 - b1) >= 75 and (gg1 - b1) >= 20)
         if is_g0:
             g0 += 1
         if is_g1:
@@ -2741,70 +2795,85 @@ def _eval_skill_ring_pair(cap0: bytearray, cap1: bytearray) -> tuple[bool, int, 
         if is_g0 != is_g1:
             diff += 1
     gold_n = g0 if g0 >= g1 else g1
-    return (gold_n >= 22 and diff >= 12, gold_n, diff)
+    return (gold_n >= 25 and diff >= 6, gold_n, diff)
 
 
-def _skill_ring_active(hdc_src, w: int, h: int, ox: int, oy: int) -> tuple[bool, int, int]:
+def _skill_ring_active(hdc_src, w: int, h: int, ox: int, oy: int) -> tuple[bool, int, int, int, int]:
     """Detecta se o arco dourado de autoskill.png esta girando ao redor da skill direita."""
-    if w < _RING_SIZE or h < _RING_SIZE:
-        return (False, 0, 0)
-    sx, sy = _skill_ring_coords(w, h, ox, oy)
+    if w < _RING_SNAP_SIZE or h < _RING_SNAP_SIZE:
+        return (False, 0, 0, 0, 0)
+    ncx, ncy = _skill_ring_coords(w, h, ox, oy)
+    cx, cy = _snap_skill_center(hdc_src, ncx, ncy, w, h, ox, oy)
+    sx = max(ox, min(ox + w - _RING_SIZE, cx - _RING_HALF))
+    sy = max(oy, min(oy + h - _RING_SIZE, cy - _RING_HALF))
     cap0 = _capture_region(hdc_src, sx, sy, _RING_SIZE, _RING_SIZE)
     if cap0 is None:
-        return (False, 0, 0)
-    time.sleep(0.14)
+        return (False, 0, 0, cx, cy)
+    time.sleep(0.22)
     cap1 = _capture_region(hdc_src, sx, sy, _RING_SIZE, _RING_SIZE)
     if cap1 is None:
-        return (False, 0, 0)
-    return _eval_skill_ring_pair(cap0, cap1)
+        return (False, 0, 0, cx, cy)
+    ok, gn, dn = _eval_skill_ring_pair(cap0, cap1)
+    return (ok, gn, dn, cx, cy)
 
 
 def _skill_ring_loop() -> None:
     """Monitora o adorno giratorio da skill; se parar, envia SHIFT + Right Click."""
     stopped_streak = 0
     last_recover = 0.0
+    last_log = 0.0
+    last_spinning = None
     while not state.stop:
-        if (
-            _GAME != "pt_eu"
-            or not _can_tick()
-            or not state.ready
-            or not getattr(_settings, "skill_ring_guard", True)
-            or state.syncing
-            or state.hp_critical
-        ):
-            stopped_streak = 0
-            time.sleep(0.25)
-            continue
-
-        dims = _client_dims()
-        if not dims:
-            time.sleep(0.25)
-            continue
-        w, h, ox, oy = dims
-        hdc = user32.GetDC(None)
-        if not hdc:
-            time.sleep(0.25)
-            continue
         try:
-            spinning, _gn, _dn = _skill_ring_active(hdc, w, h, ox, oy)
-        finally:
-            user32.ReleaseDC(None, hdc)
-
-        if spinning:
-            stopped_streak = 0
-            time.sleep(0.35)
-            continue
-
-        stopped_streak += 1
-        now = time.monotonic()
-        if stopped_streak >= 2 and (now - last_recover) >= 2.2:
-            if _ic and _can_tick() and not state.syncing and not state.hp_critical:
-                _move_before_combat_click(_ic)
-                _shift_right_click(_ic)
-                last_recover = time.monotonic()
+            if (
+                _GAME != "pt_eu"
+                or not _can_tick()
+                or not state.ready
+                or not getattr(_settings, "skill_ring_guard", True)
+                or state.syncing
+                or state.hp_critical
+            ):
                 stopped_streak = 0
-                _log("[RING] adorno parou -> SHIFT+RightClick")
-        time.sleep(0.25)
+                time.sleep(0.25)
+                continue
+
+            dims = _client_dims()
+            if not dims:
+                time.sleep(0.25)
+                continue
+            w, h, ox, oy = dims
+            hdc = user32.GetDC(None)
+            if not hdc:
+                time.sleep(0.25)
+                continue
+            try:
+                spinning, gn, dn, cx, cy = _skill_ring_active(hdc, w, h, ox, oy)
+            finally:
+                user32.ReleaseDC(None, hdc)
+
+            now = time.monotonic()
+            if spinning != last_spinning or (now - last_log) >= 8.0:
+                last_spinning = spinning
+                last_log = now
+                _log(f"[RING] spin={spinning} gold={gn} diff={dn} c=({cx},{cy}) dims={w}x{h}+{ox}+{oy}")
+
+            if spinning:
+                stopped_streak = 0
+                time.sleep(0.30)
+                continue
+
+            stopped_streak += 1
+            if stopped_streak >= 2 and (now - last_recover) >= 2.2:
+                if _ic and _can_tick() and not state.syncing and not state.hp_critical:
+                    _move_before_combat_click(_ic)
+                    _shift_right_click(_ic)
+                    last_recover = time.monotonic()
+                    stopped_streak = 0
+                    _log(f"[RING] adorno parou (gold={gn} diff={dn}) -> SHIFT+RightClick")
+            time.sleep(0.25)
+        except Exception as exc:
+            _log(f"[ERR] skill_ring_loop: {exc}")
+            time.sleep(0.5)
 
 
 def _idle_tick() -> None:
